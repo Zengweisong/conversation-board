@@ -98,9 +98,12 @@ export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProj
       setAnalysis((current) => current === pending ? { ...pending, error: String(error), busy: false } : current);
     }
   }
-  const totals = new Map(projects.map(({ id, name, settings }, index) => [id, {
-    id, name: settings.displayName ?? name, color: shareColor(index), tokens: 0, hasTokens: false, turns: 0, sessions: 0
-  }]));
+  const totals = new Map(projects.map(({ id, name, settings }, index) => {
+    const shade = index % 2 ? "white" : "black";
+    const shadeWeight = 25 + 35 * index / projects.length;
+    const color = index === 0 ? "var(--accent)" : `color-mix(in oklab, var(--accent), ${shade} ${shadeWeight}%)`;
+    return [id, { id, name: settings.displayName ?? name, color, tokens: 0, hasTokens: false, turns: 0, sessions: 0 }];
+  }));
   const linkedProjects = new Map<string, string>();
   const fileCounts = new Map<string, number>();
   const progress = new Map<string, {
@@ -139,14 +142,18 @@ export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProj
     }
   }
 
+  const skillCounts = new Map<string, number>();
   for (const { sessionId, projectId, days } of usage ?? []) {
     const row = totals.get(projectId ?? linkedProjects.get(sessionId) ?? "");
     if (!row) continue;
     const matchingDays = days.filter(({ date }) => dateInRange(date, dateRange));
     if (!matchingDays.length) continue;
     row.sessions += 1;
-    for (const { totalTokens, turns } of matchingDays) {
+    for (const { totalTokens, turns, skillTurns } of matchingDays) {
       row.turns += turns;
+      for (const [skill, count] of Object.entries(skillTurns ?? {})) {
+        skillCounts.set(skill, (skillCounts.get(skill) ?? 0) + count);
+      }
       if (totalTokens != null) {
         row.tokens += totalTokens;
         row.hasTokens = true;
@@ -154,6 +161,7 @@ export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProj
     }
   }
 
+  const skills = [...skillCounts].sort(([a, aCount], [b, bCount]) => bCount - aCount || a.localeCompare(b));
   const rows = [...totals.values()].sort((a, b) => b.tokens - a.tokens || b.turns - a.turns);
   const total = rows.reduce((sum, row) => sum + row.tokens, 0);
   const sessionCount = rows.reduce((sum, row) => sum + row.sessions, 0);
@@ -229,6 +237,18 @@ export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProj
             })}
           </ul>
         </div> : <p className="ci-usage-empty" role="status">{rows.length ? "所选日期内暂无项目用量" : "暂无可统计项目"}</p>)}
+      </section>
+
+      <section className="ci-usage ci-skill-usage" aria-labelledby="ci-skill-usage-title" aria-busy={!usage && !usageError}>
+        <h2 id="ci-skill-usage-title">Skill 使用统计</h2>
+        <p className="ci-usage-caption">按对话轮次统计 · 与项目用量使用同一日期范围</p>
+        {!usage ? <p className="ci-usage-empty" role="status">{usageError ? "Skill 使用记录读取失败" : "正在读取本地对话…"}</p>
+          : invalidDates ? <p className="ci-usage-empty" role="status">请在项目用量中选择有效的日期范围</p>
+          : skills.length ? <ul className="ci-skill-ranking" aria-label="Skill 使用轮次">
+            {skills.map(([skill, count]) => <li key={skill}>
+              <span>{skill}</span><strong>{exact.format(count)} 轮</strong>
+            </li>)}
+          </ul> : <p className="ci-usage-empty" role="status">所选日期内暂无 Skill 使用记录</p>}
       </section>
 
       <section className="ci-usage ci-progress-card" aria-label="项目日进度">

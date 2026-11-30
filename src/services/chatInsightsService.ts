@@ -12,7 +12,7 @@ interface CodexTurnUsage {
 export interface CodexSessionUsage {
   sessionId: string;
   projectId: string | null;
-  days: { date: string | null; totalTokens: number | null; turns: number }[];
+  days: { date: string | null; totalTokens: number | null; turns: number; skillTurns?: Record<string, number> }[];
 }
 
 export interface ChatTaskSource {

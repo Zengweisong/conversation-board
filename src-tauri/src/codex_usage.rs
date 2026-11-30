@@ -120,6 +120,8 @@ struct DailyUsage {
     date: Option<String>,
     total_tokens: Option<u64>,
     turns: usize,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skill_turns: BTreeMap<String, usize>,
 }
 
 pub(crate) fn summarize_sessions(
@@ -150,8 +152,12 @@ pub(crate) fn summarize_sessions(
                 date: date.map(|date| date.to_string()),
                 total_tokens: None,
                 turns: 0,
+                skill_turns: BTreeMap::new(),
             });
             day.turns += 1;
+            for skill in &turn.activity.skills {
+                *day.skill_turns.entry(skill.clone()).or_default() += 1;
+            }
             if let Some(tokens) = turn.total_tokens {
                 day.total_tokens = Some(day.total_tokens.unwrap_or(0).saturating_add(tokens));
             }
@@ -578,12 +584,15 @@ mod tests {
         let active_transcript = r#"{"type":"session_meta","payload":{"cwd":"C:/dev/app/subdir"}}
 {"timestamp":"2026-11-24T12:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"question"}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":120},"last_token_usage":{"total_tokens":120}}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"question","item":{"type":"CommandExecution","status":"completed","exit_code":0,"parsed_cmd":[{"type":"read","path":"C:/skills/review/SKILL.md"},{"type":"read","path":"C:/skills/review/SKILL.md"}]}}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"question","item":{"type":"CommandExecution","status":"completed","exit_code":1,"parsed_cmd":[{"type":"read","path":"C:/skills/missing/SKILL.md"}]}}}
 {"timestamp":"2026-11-25T12:00:00Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"question"}}
 "#;
         fs::write(active.join(&active_name), active_transcript).unwrap();
         fs::write(archived.join(&active_name), active_transcript).unwrap();
         fs::write(archived.join(format!("rollout-{archived_id}.jsonl")), r#"{"type":"session_meta","payload":{"cwd":"C:/dev/app"}}
 {"type":"event_msg","payload":{"type":"turn_started","turn_id":"discussion"}}
+{"type":"event_msg","payload":{"type":"item_completed","turn_id":"discussion","item":{"type":"CommandExecution","status":"completed","exit_code":0,"parsed_cmd":[{"type":"read","path":"C:/skills/plan/SKILL.md"}]}}}
 {"type":"event_msg","payload":{"type":"turn_completed","turn_id":"discussion"}}
 "#).unwrap();
         fs::write(active.join("rollout-33333333-3333-3333-3333-333333333333.jsonl"), r#"{"type":"session_meta","payload":{"cwd":"C:/dev/app","source":{"subagent":{"thread_spawn":{}}}}}
@@ -608,14 +617,17 @@ mod tests {
         let question = &initial[0].days[0];
         assert_eq!(question.date, Some(local_date("2026-11-25T12:00:00Z")));
         assert_eq!((question.total_tokens, question.turns), (Some(120), 1));
+        assert_eq!(question.skill_turns, BTreeMap::from([("review".to_owned(), 1)]));
         assert_eq!(initial[1].session_id, archived_id);
         assert_eq!(initial[1].project_id.as_deref(), Some("C:/dev/app"));
         let archive = &initial[1].days[0];
         assert_eq!((archive.date.as_deref(), archive.total_tokens, archive.turns), (None, None, 1));
+        assert_eq!(serde_json::to_value(archive).unwrap()["skillTurns"], serde_json::json!({"plan": 1}));
         assert_eq!(updated[0].days.len(), 2);
         let follow_up = &updated[0].days[1];
         assert_eq!(follow_up.date, Some(local_date("2026-11-26T12:01:00Z")));
         assert_eq!((follow_up.total_tokens, follow_up.turns), (Some(30), 1));
+        assert!(follow_up.skill_turns.is_empty());
     }
 
     #[test]

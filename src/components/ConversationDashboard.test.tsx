@@ -104,16 +104,18 @@ it("filters usage by local turn dates and counts a conversation only once across
   vi.setSystemTime(new Date(2026, 10, 26, 12));
   mockRecords(false, insightSources, [
     { sessionId: "multi-day", projectId: "app", days: [
-      { date: "2026-11-20", totalTokens: 200, turns: 1 },
+      { date: "2026-11-20", totalTokens: 200, turns: 1, skillTurns: { review: 1 } },
       { date: "2026-11-26", totalTokens: 100, turns: 2 }
     ] },
-    { sessionId: "another", projectId: "empty", days: [{ date: "2026-11-20", totalTokens: 300, turns: 1 }] },
-    { sessionId: "earlier", projectId: "app", days: [{ date: "2026-11-11", totalTokens: 400, turns: 1 }] },
+    { sessionId: "another", projectId: "empty", days: [{ date: "2026-11-20", totalTokens: 300, turns: 1, skillTurns: { review: 1 } }] },
+    { sessionId: "earlier", projectId: "app", days: [{ date: "2026-11-11", totalTokens: 400, turns: 1, skillTurns: { investigate: 1 } }] },
     { sessionId: "undated", projectId: "app", days: [{ date: null, totalTokens: 200, turns: 1 }] }
   ]);
   await render();
   await act(async () => container.querySelector<HTMLButtonElement>(".ci-usage-entry")!.click());
   const usage = container.querySelector(".ci-analysis-share")!;
+  const skills = container.querySelector(".ci-skill-usage")!;
+  const skillRows = () => [...skills.querySelectorAll("li")].map((row) => row.textContent);
   const range = filterTrigger("用量日期范围");
   const pickRange = async (label: string) => {
     await act(async () => range.click());
@@ -124,11 +126,14 @@ it("filters usage by local turn dates and counts a conversation only once across
     expect(usage.querySelector(".ci-usage-caption")?.textContent).toContain(`${sessions} 个对话`);
   };
   expectUsage("1,200", 4);
+  expect(skillRows()).toEqual(["review2 轮", "investigate1 轮"]);
   await pickRange("今天");
   expectUsage("100", 1);
+  expect(skills.textContent).toContain("所选日期内暂无 Skill 使用记录");
   expect(usage.querySelector('[aria-label="开发工具，100 Token · 2 轮 · 1 个对话"]')).not.toBeNull();
   await pickRange("近 7 天");
   expectUsage("600", 2);
+  expect(skillRows()).toEqual(["review2 轮"]);
   expect(usage.querySelector(".ci-usage-ranking strong")?.textContent).toBe("50.0%");
   await pickRange("近 30 天");
   expectUsage("1,000", 3);
@@ -143,10 +148,12 @@ it("filters usage by local turn dates and counts a conversation only once across
   await pickDate("用量开始日期", 20);
   await pickDate("用量结束日期", 20);
   expectUsage("500", 2);
+  expect(skillRows()).toEqual(["review2 轮"]);
   expect(usage.querySelector(".ci-usage-ranking strong")?.textContent).toBe("60.0%");
   await pickDate("用量开始日期", 21);
   expect(usage.querySelector('[role="alert"]')?.textContent).toContain("开始日期不能晚于结束日期");
   expect(usage.querySelector(".ci-usage-total")).toBeNull();
+  expect(skillRows()).toEqual([]);
   await pickRange("全部日期");
   expectUsage("1,200", 4);
   expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_chat_sync_project_usage")).toHaveLength(1);
