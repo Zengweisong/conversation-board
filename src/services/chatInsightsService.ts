@@ -42,6 +42,7 @@ export interface ProjectCatalog { projects: CodexProject[]; sessionProjects: Rec
 export function conversationProjectIds(tasks: readonly ChatTask[], categories: readonly Category[], catalog: ProjectCatalog) {
   const idsByName = new Map<string, Set<string>>();
   for (const project of catalog.projects) {
+    if (project.id.startsWith("board:")) continue;
     const names = [project.name, ...project.rootPaths.map((path) => path.split(/[\\/]/).filter(Boolean).pop() ?? "")];
     for (const name of names) {
       const key = name.toLowerCase();

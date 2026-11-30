@@ -346,7 +346,13 @@ fn show_reminder_notification(
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        restore_main_window(app);
+    }));
+
+    builder
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_sql::Builder::default()
@@ -380,6 +386,7 @@ fn main() {
             chat_sync::refresh_chat_board_dispatches,
             chat_sync::set_chat_sync_task_archived,
             chat_sync::get_chat_sync_projects,
+            chat_sync::create_chat_board_project,
             chat_sync::get_chat_sync_project_usage,
             chat_sync::analyze_chat_project_requirements,
             chat_sync::save_chat_sync_project,

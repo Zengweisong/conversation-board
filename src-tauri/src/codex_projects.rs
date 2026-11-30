@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path};
 
+pub const BOARD_PROJECT_PREFIX: &str = "board:";
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct ProjectCatalog {
@@ -55,6 +57,17 @@ impl ProjectCatalog {
         self.local_projects.contains_key(id)
     }
 
+    pub fn project(&self, id: &str) -> Option<&RegisteredProject> {
+        self.local_projects.get(id)
+    }
+
+    pub fn add_board_project(&mut self, id: String, name: String, root_path: Option<String>) {
+        self.local_projects.insert(id, RegisteredProject {
+            name,
+            root_paths: root_path.into_iter().collect(),
+        });
+    }
+
     pub fn project_for(&self, session: &str, cwd: Option<&str>) -> Option<&str> {
         self.project_for_with_preference(session, cwd, |_| false)
     }
@@ -84,7 +97,7 @@ impl ProjectCatalog {
                 {
                     continue;
                 }
-                let rank = (root.len(), preferred(id));
+                let rank = (root.len(), preferred(id), !id.starts_with(BOARD_PROJECT_PREFIX));
                 match best {
                     Some((_, current)) if current > rank => {}
                     Some((other, current)) if current == rank => ambiguous |= other != id,

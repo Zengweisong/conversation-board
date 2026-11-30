@@ -203,6 +203,12 @@ function mockRecords(duplicateNames = false, sources = insightSources, usage: Co
       return;
     }
     if (command === "get_chat_sync_projects") return { projects, sessionProjects: { "session-a": "app", "session-b": "app" } };
+    if (command === "create_chat_board_project") {
+      const item = { id: "board:new", name: "个人计划", rootPaths: ["C:/dev/个人计划"], hidden: false,
+        settings: { displayName: null, tracked: false } };
+      projects.push(item);
+      return item;
+    }
     if (command === "set_chat_sync_project_hidden") {
       const { projectId, hidden } = args as { projectId: string; hidden: boolean };
       projects.find(({ id }) => id === projectId)!.hidden = hidden;
@@ -222,10 +228,12 @@ it("lists projects with zero tasks, saves editable project settings, and filters
   const projectButtons = () => [...container.querySelectorAll<HTMLButtonElement>(".ci-project-select")];
   expect(projectButtons().map(({ textContent }) => textContent)).toEqual(["开发工具2 项", "还没有事项的项目0 项"]);
   expect(projectButtons().map(({ title }) => title)).toEqual(["C:/dev/app", "C:/dev/empty"]);
+  expect(record("登录功能")?.querySelector(".ci-task-project")?.textContent).toBe("开发工具");
   await act(async () => projectButtons()[1].click());
   expect(container.textContent).toContain("此项目暂无同步事项");
   await act(async () => projectButtons()[0].click());
   expect(timelineTitles()).toEqual(["整理接口文档", "登录功能"]);
+  expect(container.querySelector(".ci-task-project")).toBeNull();
 
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="编辑项目 还没有事项的项目"]')!.click());
   const form = container.querySelector<HTMLFormElement>(".ci-project-form")!;
@@ -244,6 +252,7 @@ it("lists projects with zero tasks, saves editable project settings, and filters
   await act(async () => container.querySelector<HTMLButtonElement>(".ci-project-filter")!.click());
   expect(projectButtons()).toHaveLength(2);
   expect(timelineTitles()).toHaveLength(3);
+  expect(record("登录功能")?.querySelector(".ci-task-project")?.textContent).toBe("开发工具");
 });
 it("keeps the sidebar mounted for the transition while blocking interaction when collapsed", async () => {
   mockRecords(); const { setSidebarCollapsed } = await render();
@@ -323,7 +332,7 @@ it("distinguishes separate Codex project IDs even when name and path match", asy
   expect(heading?.textContent).toBe("编辑 开发工具");
   expect(heading?.title).toBe("C:/dev/app · #empty");
 });
-it("quickly removes projects and their tasks from the board, with undo and later restoration", async () => {
+it("quickly removes projects and their tasks, with undo and no removed section", async () => {
   mockRecords(); await render();
   const removeProject = () => container.querySelector<HTMLButtonElement>('[aria-label="移出看板 开发工具"]')!;
   await act(async () => removeProject().click());
@@ -347,16 +356,28 @@ it("quickly removes projects and their tasks from the board, with undo and later
   await render();
   expect(removeProject()).toBeNull();
   expect(container.querySelector(".ci-project-undo")).toBeNull();
-  expect(container.querySelector(".ci-removed-projects summary")?.textContent).toContain("已移除");
-  const removedLabel = container.querySelector<HTMLElement>(".ci-removed-projects .ci-project-label");
-  expect(removedLabel?.textContent).toBe("开发工具");
-  expect(removedLabel?.title).toBe("C:/dev/app");
-  await act(async () => {
-    container.querySelector<HTMLDetailsElement>(".ci-removed-projects")!.open = true;
-    container.querySelector<HTMLButtonElement>('[aria-label="恢复项目 开发工具"]')!.click();
-  });
-  expect(removeProject()).not.toBeNull();
-  expect(timelineTitles()).toHaveLength(3);
+  expect(container.textContent).not.toContain("已移除");
+  expect(timelineTitles()).toHaveLength(1);
+});
+it("adds the selected folder as a project and leaves selection unchanged when the picker is canceled", async () => {
+  mockRecords(); await render();
+  const filter = container.querySelector<HTMLButtonElement>(".ci-project-filter")!;
+  const add = container.querySelector<HTMLButtonElement>(".ci-project-add")!;
+  await act(async () => filter.click());
+  vi.mocked(invoke).mockResolvedValueOnce(null);
+  await act(async () => add.click());
+  expect(invoke).toHaveBeenCalledWith("create_chat_board_project");
+  expect(filter.getAttribute("aria-pressed")).toBe("true");
+  expect(container.querySelector(".ci-project-rail [role=alert]")).toBeNull();
+
+  await act(async () => add.click());
+  const selected = container.querySelector<HTMLButtonElement>('.ci-project-select[aria-pressed="true"]');
+  expect(selected?.textContent).toBe("个人计划0 项");
+  expect(selected?.title).toBe("C:/dev/个人计划");
+  await act(async () => root.unmount());
+  container.remove();
+  await render();
+  expect(container.querySelector(".ci-project-list")?.textContent).toContain("个人计划0 项");
 });
 it("dismisses the latest removal notice after three seconds and keeps keyboard undo available", async () => {
   vi.useFakeTimers();
@@ -418,6 +439,8 @@ it("shows the matching turn's token use and observed quota changes on the card",
   expect(container.querySelectorAll(".ci-task-usage")).toHaveLength(1);
 });
 it("shows a completed conversation and its tokens with quota hidden", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 10, 30, 12));
   const title = "这个页面为什么有两列？";
   mockRecords(false, [...insightSources, {
     noteId: 7, sessionId: "question-only", evidence: title, conversation: true,
@@ -427,10 +450,24 @@ it("shows a completed conversation and its tokens with quota hidden", async () =
   await render(() => [insightNote(7, { title, completed: true, status: "completed" })], null, false);
   const card = container.querySelector('[aria-label="编辑：这个页面为什么有两列？"]')?.closest(".ci-task");
   expect(card?.closest(".ci-timeline-day")).not.toBeNull();
+  expect(card?.closest(".ci-timeline-day")?.querySelector('h2 time[aria-current="date"]')?.textContent).toBe("今天");
   expect(card?.querySelector(".ci-task-kind")?.textContent).toBe("对话记录");
+  expect(card?.querySelector(".ci-task-kind svg")?.getAttribute("width")).toBe("12");
   expect(card?.querySelector(".ci-task-token-usage strong")?.textContent).toBe("240 Token");
   expect(card?.querySelector('[role="meter"]')).toBeNull();
   expect(card?.querySelector('[title="在 Codex 中查看"]')).not.toBeNull();
+});
+it("shows a long conversation prompt once on the timeline and keeps it in the editor", async () => {
+  const request = "计划开发一个应用。\n".repeat(15);
+  const title = request.replace(/\s+/g, " ").slice(0, 52) + "…";
+  mockRecords(false, [{ noteId: 7, sessionId: "session-a", evidence: request,
+    conversation: true, syncedAt: null, archived: false }]);
+  await render(() => [insightNote(7, { title, completed: true, status: "completed" })]);
+  const card = record(title)!;
+  expect(card.querySelector(".ci-task-open strong")?.textContent).toBe(title);
+  expect(card.querySelector(".ci-task-evidence")).toBeNull();
+  await act(async () => card.querySelector<HTMLButtonElement>(".ci-task-open")!.click());
+  expect(document.querySelector(".ci-editor-sources blockquote")?.textContent).toBe(request);
 });
 it("keeps the synced file names in the card details", async () => {
   mockRecords();
@@ -442,6 +479,8 @@ it("keeps the synced file names in the card details", async () => {
   await render();
   const card = record("看板设计")!;
   expect(card.textContent).not.toMatch(/Board\.tsx|board\.css/);
+  expect(card.querySelector(".ci-task-kind")?.textContent).toBe("代码改动");
+  expect(card.querySelector(".ci-task-kind svg")?.getAttribute("width")).toBe("12");
   await act(async () => card.querySelector<HTMLButtonElement>(".ci-task-open")!.click());
   const details = document.querySelector<HTMLDetailsElement>(".ci-editor-dialog .ci-editor-sources")!;
   await act(async () => details.querySelector("summary")!.click());
@@ -601,7 +640,7 @@ it("retains composer text after an outside save fails and avoids submitting twic
   await act(async () => container.querySelector<HTMLButtonElement>(".ci-add-task")!.click());
   const form = container.querySelector<HTMLFormElement>(".ci-create-task")!;
   const input = form.querySelector("input")!;
-  const outside = container.querySelector<HTMLElement>(".ci-header h1")!;
+  const outside = container.querySelector<HTMLElement>(".ci-header .ci-connection")!;
   await enterTaskContent(form, "要保存的事项");
   await act(async () => { outside.click(); outside.click(); });
   expect(save).toHaveBeenCalledOnce();
@@ -848,7 +887,8 @@ it("shows all records on a single timeline without status buttons", async () => 
   const older = new Date(2026, 10, 18, 23, 55).toISOString();
   mockRecords(false, [...insightSources, { ...insightSources[3], noteId: 7, syncedAt: completedAt }]);
   await render(() => [insightNote(7, { title: "较早的记录", completed: true, completedAt: older })], completedAt);
-  expect(container.querySelector("h1")?.textContent).toBe("记录时间线");
+  expect(container.querySelector(".ci-header h1")).toBeNull();
+  expect(container.querySelector(".ci-header .ci-connection")?.textContent).toContain("自动同步已开启");
   const actions = container.querySelector(".ci-record-actions")!;
   expect([...actions.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["添加事项"]);
   expect([...container.querySelectorAll(".ci-timeline-day h2 time")].map((time) => time.getAttribute("datetime")))

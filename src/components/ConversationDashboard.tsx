@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Archive, ArchiveRestore, ArrowLeft, CalendarDays, FolderClosed, Gauge, MessageSquare, Pencil, Plus, RefreshCw, Search } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, CalendarDays, CodeXml, FolderClosed, Gauge, MessageSquare, Pencil, Plus, RefreshCw, Search } from "lucide-react";
 import type { Note, NoteContentUpdate } from "../types/note";
 import type { Category } from "../types/category";
 import { codeChangeEvidencePrefix, conversationProjectIds, conversationTasks, dateInRange, datePeriodOptions, dateRangeForPeriod, isOverdue,
@@ -45,7 +45,7 @@ function groupTimeline(items: ChatTask[]) {
   const today = localDateKey(now);
   now.setDate(now.getDate() - 1);
   const yesterday = localDateKey(now);
-  const groups = new Map<string, { label: string; items: ChatTask[] }>();
+  const groups = new Map<string, { label: string; isToday: boolean; items: ChatTask[] }>();
   const dated = items.map((item) => {
     const timestamp = timelineTimestamp(item);
     return { item, date: timestamp ? new Date(timestamp) : null };
@@ -57,6 +57,7 @@ function groupTimeline(items: ChatTask[]) {
     else groups.set(day, {
       label: day === today ? "今天" : day === yesterday ? "昨天" : !date ? "日期未知"
         : day.startsWith(today.slice(0, 4)) ? timelineDateLabel.format(date) : day,
+      isToday: day === today,
       items: [item]
     });
   }
@@ -336,6 +337,17 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
       ...current, projects: current.projects.map((item) => item.id === projectId ? { ...item, ...patch } : item)
     });
   };
+  const createProject = async () => {
+    const created = await invoke<CodexProject | null>("create_chat_board_project");
+    if (!created) return;
+    catalogRevision.current++;
+    setCatalog((current) => current && {
+      ...current, projects: [...current.projects.filter(({ id }) => id !== created.id), created]
+    });
+    setTrackedOnly(false);
+    setProject(created.id);
+    setRefresh((value) => value + 1);
+  };
   const saveProject = async (projectId: string, settings: ProjectSettings) => {
     const saved = await invoke<ProjectSettings>("save_chat_sync_project", {
       projectId, displayName: settings.displayName ?? "", tracked: settings.tracked
@@ -357,9 +369,12 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
     const latestEvidence = evidence.find((source) => source.evidence);
     const excerpt = latestEvidence?.evidence;
     const isCodeChange = excerpt?.startsWith(codeChangeEvidencePrefix);
-    const summary = isCodeChange ? null
-      : latestEvidence?.conversation && excerpt === note.title ? note.details : excerpt || note.details;
+    const conversationText = latestEvidence?.conversation ? excerpt?.replace(/\s+/g, " ").trim() : undefined;
+    const titlePreviewsPrompt = conversationText === note.title
+      || (note.title.endsWith("…") && conversationText?.startsWith(note.title.slice(0, -1)));
+    const summary = isCodeChange ? null : titlePreviewsPrompt ? note.details : excerpt || note.details;
     const projectId = projectIds.get(note.id)!;
+    const projectLabel = activeProject === "all" ? projectName(projectId) : null;
     const taskProject = evidence.find((source) => source.manual && source.projectId)?.projectId
       ?? (registeredById.has(projectId) ? projectId : null);
     const dispatch = evidence.find(({ dispatchThreadId }) => dispatchThreadId);
@@ -372,11 +387,11 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
         const trigger = currentTarget.querySelector<HTMLButtonElement>(".ci-task-open");
         if (trigger) openEditor(note.id, trigger);
       }}>
-      <div className="ci-task-meta">
-        <span className="ci-task-project" title={projectName(projectId)}>{projectName(projectId)}</span>
+      {(projectLabel || latestEvidence?.conversation || isCodeChange) && <div className="ci-task-meta">
+        {projectLabel && <span className="ci-task-project" title={projectLabel}>{projectLabel}</span>}
         {latestEvidence?.conversation && <span className="ci-task-kind"><MessageSquare size={12} aria-hidden="true" />对话记录</span>}
-        {isCodeChange && <span className="ci-task-kind">代码改动</span>}
-      </div>
+        {isCodeChange && <span className="ci-task-kind"><CodeXml size={12} aria-hidden="true" />代码改动</span>}
+      </div>}
       <button type="button" className="ci-task-open" aria-label={`编辑：${note.title}`} aria-haspopup="dialog"
         onClick={(event) => openEditor(note.id, event.currentTarget)}>
         <strong>{note.title}</strong>{summary && <span className="ci-task-evidence">{summary}</span>}
@@ -439,7 +454,7 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
             {catalog && <ConversationProjects projects={registered} counts={counts} descriptions={projectDescriptions}
               selected={activeProject} trackedOnly={trackedOnly}
               onSelect={setProject} onTrackedOnly={(enabled) => { setTrackedOnly(enabled); setProject("all"); }}
-              onSave={saveProject} onSetHidden={setProjectHidden} />}
+              onCreate={createProject} onSave={saveProject} onSetHidden={setProjectHidden} />}
             {catalog && <button ref={usageButton} className="ci-usage-entry" type="button"
               onClick={() => setShowUsage(true)}><Gauge size={16} aria-hidden="true" /><span>仪表盘</span><span aria-hidden="true">↗</span></button>}
           </div>
@@ -448,18 +463,13 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
       <section className="ci-actions" aria-label="行动看板">
         {appAlert}
         <header className="ci-header">
-          <div className="ci-title">
-            <span className="ci-title-icon"><CalendarDays size={22} aria-hidden="true" /></span>
-            <div>
-              <h1>{showArchived ? "归档记录" : "记录时间线"}</h1>
-              <div className="ci-connection">
-                <span className={`ci-signal ${sync?.enabled ? "connected" : ""}`} />
-                <span>{sync ? sync.enabled ? "自动同步已开启" : "同步未连接" : "正在读取同步状态"}</span>
-                {sync?.pending ? <span>{sync.pending} 轮待分析</span> : null}
-                {sync?.failed ? <span className="ci-warning">{sync.failed} 轮分析失败</span> : null}
-                {overdue > 0 && !showArchived && <span className="ci-warning">{overdue} 项已过期</span>}
-              </div>
-            </div>
+          {showArchived && <h1>归档记录</h1>}
+          <div className="ci-connection">
+            <span className={`ci-signal ${sync?.enabled ? "connected" : ""}`} />
+            <span>{sync ? sync.enabled ? "自动同步已开启" : "同步未连接" : "正在读取同步状态"}</span>
+            {sync?.pending ? <span>{sync.pending} 轮待分析</span> : null}
+            {sync?.failed ? <span className="ci-warning">{sync.failed} 轮分析失败</span> : null}
+            {overdue > 0 && !showArchived && <span className="ci-warning">{overdue} 项已过期</span>}
           </div>
           {sources && !showArchived && <div className="ci-record-actions">
             <button ref={addTrigger} className="ci-add-task" type="button" aria-label="添加待处理事项"
@@ -556,8 +566,8 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
           )}
           <section className="ci-records" aria-label={showArchived ? "归档记录" : "时间线记录"}
             tabIndex={filtered.length ? 0 : undefined}>
-            {[...timeline].map(([day, { label, items }]) => <section className="ci-timeline-day" key={day}>
-              <h2>{day ? <time dateTime={day}>{label}</time> : label}</h2>
+            {[...timeline].map(([day, { label, isToday, items }]) => <section className="ci-timeline-day" key={day}>
+              <h2>{day ? <time dateTime={day} aria-current={isToday ? "date" : undefined}>{label}</time> : <span>{label}</span>}</h2>
               <div className="ci-timeline-list">{items.map((task) => renderTask(task))}</div>
             </section>)}
             {filtered.length === 0 && !noMatchingTasks && <div className="ci-empty">

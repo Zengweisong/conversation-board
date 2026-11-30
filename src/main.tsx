@@ -8,6 +8,7 @@ import { ChatSyncSettings } from "./components/ChatSyncSettings";
 import { SyncAnalysisSettings } from "./components/SyncAnalysisSettings";
 import { ConversationDashboard } from "./components/ConversationDashboard";
 import { SelectField, type SelectOption } from "./components/SelectField";
+import { StartupIntro } from "./components/StartupIntro";
 import { ThemeColorPicker } from "./components/ThemeColorPicker";
 import { useCategories } from "./hooks/useCategories";
 import { useNotes } from "./hooks/useNotes";
@@ -37,6 +38,7 @@ function ConversationBoardApp() {
   const [closeBusy, setCloseBusy] = useState(false);
   const [closeError, setCloseError] = useState("");
   const [closeSettingsError, setCloseSettingsError] = useState("");
+  const appShell = useRef<HTMLElement>(null);
   const settings = useRef<HTMLDialogElement>(null);
   const closeDialog = useRef<HTMLDialogElement>(null);
   const rememberChoice = useRef<HTMLInputElement>(null);
@@ -100,20 +102,36 @@ function ConversationBoardApp() {
     closeInFlight.current = true;
     setCloseBusy(true);
     setCloseError("");
+    const dialog = closeDialog.current;
+    const wasConfirming = Boolean(dialog?.open);
+    const shell = appShell.current;
+    let animation: Animation | undefined;
     try {
       if (await saveDraftBeforeClose.current?.() === false) {
         throw new Error("有事项尚未保存，请返回看板检查后重试。");
       }
       if (remember) await updateCloseAction(action);
       const appWindow = getCurrentWindow();
-      if (action === "minimize") {
-        await appWindow.hide();
-        closeDialog.current?.close();
-      } else {
-        await appWindow.destroy();
+      dialog?.close();
+      try {
+        if (shell?.animate && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+          && await appWindow.isVisible().catch(() => false)) {
+          shell.inert = true;
+          animation = shell.animate([
+            { opacity: 1, transform: "none" },
+            { opacity: 0, transform: action === "minimize" ? "translate(18px, 20px) scale(.92)" : "translateY(10px) scale(.96)" }
+          ], { duration: 240, easing: "cubic-bezier(.4, 0, .6, 1)", fill: "forwards" });
+          await animation.finished.catch(() => undefined);
+        }
+        if (action === "minimize") await appWindow.hide();
+        else await appWindow.destroy();
+      } finally {
+        animation?.cancel();
+        if (shell) shell.inert = false;
       }
     } catch (error) {
-      (closeDialog.current?.open ? setCloseError : setError)(String(error instanceof Error ? error.message : error));
+      if (wasConfirming && dialog?.isConnected && !dialog.open) dialog.showModal();
+      (dialog?.open ? setCloseError : setError)(String(error instanceof Error ? error.message : error));
       if (fromTray) {
         const appWindow = getCurrentWindow();
         await appWindow.show().then(() => appWindow.unminimize()).then(() => appWindow.setFocus()).catch(() => undefined);
@@ -258,7 +276,7 @@ function ConversationBoardApp() {
     }
   }
 
-  return <main className={`app-shell view-insights ${darkMode ? "theme-dark" : "theme-light"} font-size-${appearance.fontSize} ${appearance.minimalMode ? "minimal-mode" : ""}`}
+  return <main ref={appShell} className={`app-shell view-insights ${darkMode ? "theme-dark" : "theme-light"} font-size-${appearance.fontSize} ${appearance.minimalMode ? "minimal-mode" : ""}`}
     style={{ display: "flex", flexDirection: "column", padding: 0, ...themeColorStyle(themeColor, darkMode) }}>
     <header className="ci-window-bar" data-tauri-drag-region>
       <button type="button" className="ci-sidebar-toggle" aria-label={sidebarAction} title={sidebarAction}
@@ -270,7 +288,8 @@ function ConversationBoardApp() {
         aria-haspopup="dialog" aria-controls="ci-settings-dialog" onClick={openSettings}>
         <Settings size={15} aria-hidden="true" />
       </button>
-      <button type="button" aria-label="最小化到托盘" title="最小化到托盘" onClick={() => runWindowAction(appWindow.hide())}><Minus size={16} /></button>
+      <button type="button" aria-label="最小化到托盘" title="最小化到托盘"
+        data-window-close-control onClick={() => void executeClose("minimize")}><Minus size={16} /></button>
       <button type="button" aria-label="最大化或还原" title="最大化或还原" onClick={() => runWindowAction(appWindow.toggleMaximize())}><Square size={13} /></button>
       <button type="button" className="ci-window-close" aria-label="关闭窗口" title="关闭窗口"
         data-window-close-control onClick={requestClose}><X size={17} /></button>
@@ -283,6 +302,7 @@ function ConversationBoardApp() {
         </div>}
         onEdit={notes.editContent} saveDraftBeforeClose={saveDraftBeforeClose} />
     </div>
+    <StartupIntro />
     <dialog id="ci-settings-dialog" ref={settings} aria-label="设置" onClose={() => setThemeColorDraft(undefined)}>
       <div className="ci-setting-field">
         <div className="ci-settings-heading">

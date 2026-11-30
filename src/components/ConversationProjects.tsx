@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ChevronDown, Layers3, Pencil, Plus, RotateCcw, Star, X } from "lucide-react";
+import { Layers3, Pencil, Plus, Star, X } from "lucide-react";
 import type { CodexProject, ProjectSettings } from "../services/chatInsightsService";
 import { SelectField } from "./SelectField";
 
@@ -11,11 +11,12 @@ interface Props {
   trackedOnly: boolean;
   onSelect: (id: string) => void;
   onTrackedOnly: (enabled: boolean) => void;
+  onCreate: () => Promise<void>;
   onSave: (id: string, settings: ProjectSettings) => Promise<void>;
   onSetHidden: (id: string, hidden: boolean) => Promise<void>;
 }
 
-export function ConversationProjects({ projects, counts, descriptions, selected, trackedOnly, onSelect, onTrackedOnly, onSave, onSetHidden }: Props) {
+export function ConversationProjects({ projects, counts, descriptions, selected, trackedOnly, onSelect, onTrackedOnly, onCreate, onSave, onSetHidden }: Props) {
   const [editing, setEditing] = useState<{ id: string; displayName: string; tracked: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -24,8 +25,7 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
   const undoButton = useRef<HTMLButtonElement>(null);
   const allProjectsButton = useRef<HTMLButtonElement>(null);
   const active = projects.filter(({ hidden }) => !hidden);
-  const removed = projects.filter(({ hidden }) => hidden);
-  const undoTarget = removed.find(({ id }) => id === lastRemoved);
+  const undoTarget = projects.find(({ id, hidden }) => hidden && id === lastRemoved);
   const undoTargetId = undoTarget?.id;
   const target = active.find(({ id }) => id === editing?.id);
   const visible = active.filter(({ settings }) => !trackedOnly || settings.tracked);
@@ -51,6 +51,15 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
       setError(String(error));
       return false;
     } finally { setSaving(false); }
+  }
+  async function addProject() {
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      await onCreate();
+    } catch (error) { setError(String(error)); }
+    finally { setSaving(false); }
   }
   async function toggleTracking(id: string) {
     const project = active.find((item) => item.id === id);
@@ -97,9 +106,9 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [undoTargetId, saving, changeVisibility]);
 
-  return <section className="ci-projects" aria-label="Codex 项目">
+  return <section className="ci-projects" aria-label="项目列表">
     <header className="ci-projects-heading">
-      <h2>Codex 项目 <span>{active.length}</span></h2>
+      <h2>项目 <span>{active.length}</span></h2>
       <button type="button" className="ci-project-filter" aria-pressed={trackedOnly}
         onClick={() => onTrackedOnly(!trackedOnly)}><Star size={14} />仅追踪</button>
     </header>
@@ -153,18 +162,8 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
         }))}
         onChange={(id) => void toggleTracking(id)} />
     </div>}
-    {removed.length > 0 && <details className="ci-removed-projects">
-      <summary><ChevronDown size={14} aria-hidden="true" />已移除 <span>{removed.length}</span></summary>
-      <ul>{removed.map(({ id, name, rootPaths, settings }) => {
-        const label = settings.displayName ?? name;
-        const description = descriptions.get(id);
-        return <li key={id}>
-          <span className="ci-project-label" title={description ?? (rootPaths.join("\n") || undefined)}>{label}</span>
-          <button type="button" aria-label={`恢复项目 ${label}${description ? ` · ${description}` : ""}`}
-            disabled={saving} onClick={() => void changeVisibility(id, false)}><RotateCcw size={12} />恢复</button>
-        </li>;
-      })}</ul>
-    </details>}
+    <button type="button" className="ci-project-all ci-project-add" aria-haspopup="dialog"
+      disabled={saving} onClick={() => void addProject()}><Plus size={14} aria-hidden="true" />新增项目</button>
     {error && <p role="alert" className="ci-error">{error}</p>}
     {editing && target && <form className="ci-project-form" key={editing.id} aria-label={`编辑项目 ${target.name}`} onSubmit={async (event) => {
       event.preventDefault();

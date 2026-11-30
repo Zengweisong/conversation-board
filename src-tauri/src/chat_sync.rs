@@ -1,4 +1,4 @@
-use crate::{codex_dispatch::{self, Delivery, Dispatch, ThreadPage, TurnOutcome, QUEUE_RECEIPT_PREFIX}, codex_projects::ProjectCatalog, codex_usage::{self, TurnActivity, TurnUsage}};
+use crate::{codex_dispatch::{self, Delivery, Dispatch, ThreadPage, TurnOutcome, QUEUE_RECEIPT_PREFIX}, codex_projects::{ProjectCatalog, BOARD_PROJECT_PREFIX}, codex_usage::{self, TurnActivity, TurnUsage}};
 use chrono::{Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS chat_sync_last_analysis(id INTEGER PRIMARY KEY CHECK(
 CREATE TABLE IF NOT EXISTS chat_sync_session_dirs(session TEXT PRIMARY KEY, cwd TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_sync_project_settings(project_id TEXT PRIMARY KEY, display_name TEXT, tracked INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_sync_hidden_projects(project_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS chat_board_projects(project_id TEXT PRIMARY KEY, name TEXT NOT NULL, root_path TEXT);
 CREATE TABLE IF NOT EXISTS chat_sync_archived_tasks(note_id INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS chat_board_manual_tasks(note_id INTEGER PRIMARY KEY REFERENCES notes(id) ON DELETE CASCADE,
  project_id TEXT, created_at TEXT NOT NULL, last_thread_id TEXT);
@@ -255,7 +256,9 @@ pub async fn create_chat_board_task(
     app: tauri::AppHandle, title: String, details: String, project_id: Option<String>,
 ) -> Result<TaskSource, String> {
     let database = board_database(&app)?;
-    let cwd = project_id.as_deref().map(|id| board_project_root(&app, id)).transpose()?;
+    let cwd = if let Some(id) = project_id.as_deref() {
+        board_project_root(&connect(&database)?, &codex_home(&app)?, id)?
+    } else { None };
     if title.trim().is_empty() { return Err("请输入事项标题".into()); }
     let generated = super::sync_analysis::suggest_card_title(&task_prompt(title.trim(), details.trim())).await;
     create_board_task(&mut connect(&database)?, &title, &details, project_id, cwd.as_deref(), generated.as_deref())
@@ -296,15 +299,15 @@ pub async fn list_chat_board_threads(
     app: tauri::AppHandle, search: String, cursor: Option<String>, project_id: Option<String>,
 ) -> Result<ThreadPage, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        board_database(&app)?;
-        let catalog = if let Some(id) = project_id.as_deref() {
-            let catalog = ProjectCatalog::read(&codex_home(&app)?)?;
-            if !catalog.contains(id) {
-                return Err("找不到事项所属的 Codex 项目".into());
-            }
-            Some(catalog)
-        } else { None };
-        codex_dispatch::list_threads(search.trim(), cursor, catalog.as_ref().zip(project_id.as_deref()))
+        let database = board_database(&app)?;
+        let Some(id) = project_id.as_deref() else {
+            return codex_dispatch::list_threads(search.trim(), cursor, None);
+        };
+        let catalog = read_project_catalog(&connect(&database)?, &codex_home(&app)?)?;
+        let project = catalog.project(id).ok_or("找不到事项所属的 Codex 项目")?;
+        let scope = (!(id.starts_with(BOARD_PROJECT_PREFIX) && project.root_paths.is_empty()))
+            .then_some((&catalog, id));
+        codex_dispatch::list_threads(search.trim(), cursor, scope)
     }).await.map_err(|_| "无法读取 Codex 对话列表")?
 }
 
@@ -403,12 +406,16 @@ fn start_board_task(
         [note_id], |row| row.get(0),
     ).optional().map_err(db_error)?;
     let project_id = manual_project.unwrap_or(project_id);
-    let cwd = if thread_id.is_some() { None }
-    else if let Some(id) = project_id { Some(board_project_root(app, &id)?) }
-    else {
-        let workspace = app.path().app_data_dir().map_err(|_| "无法定位本机工作目录")?.join("codex-workspace");
-        fs::create_dir_all(&workspace).map_err(|_| "无法创建 Codex 工作目录")?;
-        Some(workspace)
+    let cwd = if thread_id.is_some() { None } else {
+        let root = project_id.as_deref().map(|id| board_project_root(&db, &codex_home(app)?, id)).transpose()?.flatten();
+        Some(match root {
+            Some(path) => path,
+            None => {
+                let workspace = app.path().app_data_dir().map_err(|_| "无法定位本机工作目录")?.join("codex-workspace");
+                fs::create_dir_all(&workspace).map_err(|_| "无法创建 Codex 工作目录")?;
+                workspace
+            }
+        })
     };
     let delivery = Dispatch::start(prompt, thread_id, cwd.as_deref())?;
     let saved = match &delivery {
@@ -538,11 +545,14 @@ fn board_database(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(database)
 }
 
-fn board_project_root(app: &tauri::AppHandle, id: &str) -> Result<PathBuf, String> {
-    let catalog = ProjectCatalog::read(&codex_home(app)?)?;
-    catalog.projects().into_iter().find(|(key, _)| *key == id)
-        .and_then(|(_, project)| project.root_paths.iter().map(PathBuf::from).find(|path| path.is_absolute() && path.is_dir()))
-        .ok_or_else(|| "找不到该 Codex 项目的本地目录".into())
+fn board_project_root(db: &Connection, home: &Path, id: &str) -> Result<Option<PathBuf>, String> {
+    let catalog = read_project_catalog(db, home)?;
+    let project = catalog.project(id).ok_or("找不到事项所属的项目")?;
+    if id.starts_with(BOARD_PROJECT_PREFIX) && project.root_paths.is_empty() {
+        return Ok(None);
+    }
+    project.root_paths.iter().map(PathBuf::from).find(|path| path.is_absolute() && path.is_dir())
+        .map(Some).ok_or_else(|| "找不到该项目的本地目录".into())
 }
 
 #[tauri::command]
@@ -576,7 +586,7 @@ pub struct ProjectSettings {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BoardProject {
+pub struct BoardProject {
     id: String,
     name: String,
     root_paths: Vec<String>,
@@ -597,6 +607,66 @@ impl BoardProjects {
             self.projects.iter().any(|project| project.id == id && !project.hidden)
         }).or_else(|| self.session_projects.get(session).map(String::as_str))
     }
+}
+
+fn read_project_catalog(db: &Connection, home: &Path) -> Result<ProjectCatalog, String> {
+    let mut catalog = ProjectCatalog::read(home)?;
+    let mut query = db.prepare("SELECT project_id, name, root_path FROM chat_board_projects").map_err(db_error)?;
+    let mut rows = query.query([]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        catalog.add_board_project(row.get(0).map_err(db_error)?, row.get(1).map_err(db_error)?, row.get(2).map_err(db_error)?);
+    }
+    Ok(catalog)
+}
+
+#[tauri::command]
+pub async fn create_chat_board_project(window: tauri::WebviewWindow) -> Result<Option<BoardProject>, String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_parent(&window)
+            .set_title("选择项目目录")
+            .pick_folder()
+        else { return Ok(None); };
+        let (_, database) = paths(window.app_handle())?;
+        create_folder_project(&connect(&database)?, &folder).map(Some)
+    }).await.map_err(|_| "无法打开项目目录选择器".to_owned())?;
+
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        Err("项目目录选择器仅在 Windows 上可用".into())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn create_folder_project(db: &Connection, folder: &Path) -> Result<BoardProject, String> {
+    let root_path = folder.to_str().ok_or("无法读取所选目录路径")?;
+    let name: String = folder.file_name().and_then(|name| name.to_str())
+        .unwrap_or(root_path).chars().take(100).collect();
+    create_board_project(db, &name, root_path)
+}
+
+fn create_board_project(db: &Connection, name: &str, root_path: &str) -> Result<BoardProject, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err("请输入 1 到 100 个字符的项目名称".into());
+    }
+    let root_path = root_path.trim();
+    let root_path = (!root_path.is_empty()).then_some(root_path);
+    if root_path.is_some_and(|path| !Path::new(path).is_absolute() || !Path::new(path).is_dir()) {
+        return Err("请输入现有本地目录的完整路径".into());
+    }
+    let id = db.query_row(
+        "INSERT INTO chat_board_projects(project_id,name,root_path) VALUES(?1 || lower(hex(randomblob(16))),?2,?3)
+         RETURNING project_id",
+        params![BOARD_PROJECT_PREFIX, name, root_path],
+        |row| row.get(0),
+    ).map_err(db_error)?;
+    Ok(BoardProject {
+        id, name: name.to_owned(), root_paths: root_path.into_iter().map(str::to_owned).collect(),
+        settings: ProjectSettings::default(), hidden: false,
+    })
 }
 
 fn read_board_projects(db: &Connection, catalog: &ProjectCatalog) -> Result<BoardProjects, String> {
@@ -642,8 +712,9 @@ fn read_board_projects(db: &Connection, catalog: &ProjectCatalog) -> Result<Boar
 #[tauri::command]
 pub fn get_chat_sync_projects(app: tauri::AppHandle) -> Result<BoardProjects, String> {
     let (_, database) = paths(&app)?;
-    let catalog = ProjectCatalog::read(&codex_home(&app)?)?;
-    read_board_projects(&connect(&database)?, &catalog)
+    let db = connect(&database)?;
+    let catalog = read_project_catalog(&db, &codex_home(&app)?)?;
+    read_board_projects(&db, &catalog)
 }
 
 #[tauri::command]
@@ -653,8 +724,9 @@ pub async fn get_chat_sync_project_usage(
     let (_, database) = paths(&app)?;
     let home = codex_home(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let catalog = ProjectCatalog::read(&home)?;
-        let board = read_board_projects(&connect(&database)?, &catalog)?;
+        let db = connect(&database)?;
+        let catalog = read_project_catalog(&db, &home)?;
+        let board = read_board_projects(&db, &catalog)?;
         codex_usage::summarize_sessions(&home, |session, cwd| {
             board.project_for(&catalog, session, cwd).map(str::to_owned)
         })
@@ -668,11 +740,12 @@ pub async fn analyze_chat_project_requirements(
     let (_, database) = paths(&app)?;
     let home = codex_home(&app)?;
     let requests = tauri::async_runtime::spawn_blocking(move || {
-        let catalog = ProjectCatalog::read(&home)?;
+        let db = connect(&database)?;
+        let catalog = read_project_catalog(&db, &home)?;
         if !catalog.contains(&project_id) {
             return Err("找不到所选的 Codex 项目".to_owned());
         }
-        let board = read_board_projects(&connect(&database)?, &catalog)?;
+        let board = read_board_projects(&db, &catalog)?;
         Ok(codex_usage::recent_project_requests(&home, |session, cwd| {
             board.project_for(&catalog, session, cwd) == Some(project_id.as_str())
         }))
@@ -696,10 +769,11 @@ pub fn set_chat_sync_project_hidden(
 
 fn editable_project_db(app: &tauri::AppHandle, project_id: &str) -> Result<Connection, String> {
     let (_, database) = paths(app)?;
-    if !ProjectCatalog::read(&codex_home(app)?)?.contains(project_id) {
-        return Err("这个项目已不在 Codex 项目清单中，请刷新看板".into());
+    let db = connect(&database)?;
+    if !read_project_catalog(&db, &codex_home(app)?)?.contains(project_id) {
+        return Err("这个项目已不在项目清单中，请刷新看板".into());
     }
-    connect(&database)
+    Ok(db)
 }
 
 fn set_project_hidden(db: &Connection, project_id: &str, hidden: bool) -> Result<(), String> {
@@ -1875,6 +1949,32 @@ mod tests {
         let after_duplicate = read_last_analysis(&db).unwrap().unwrap();
         assert_eq!(after_duplicate.project, latest.project);
         assert_eq!(after_duplicate.processed_at, latest.processed_at);
+    }
+
+    #[test]
+    fn manual_board_projects_reload_with_optional_roots_and_accept_tasks() {
+        let mut db = db();
+        let home = std::env::temp_dir().join(format!("board-project-test-{}", std::process::id()));
+        let root = std::env::current_dir().unwrap();
+        assert!(create_board_project(&db, " ", "").is_err());
+        assert!(create_board_project(&db, "项目", "relative/path").is_err());
+        let standalone = create_board_project(&db, " 个人计划 ", "").unwrap();
+        let linked = create_folder_project(&db, &root).unwrap();
+        assert_eq!(linked.name, root.file_name().unwrap().to_str().unwrap());
+        save_project_settings(&db, &standalone.id, "", true).unwrap();
+        let catalog = read_project_catalog(&db, &home).unwrap();
+        let projects = read_board_projects(&db, &catalog).unwrap();
+        let saved = projects.projects.iter().find(|item| item.id == standalone.id).unwrap();
+        assert_eq!(saved.name, "个人计划");
+        assert!(saved.settings.tracked);
+        assert_eq!(catalog.project_for("unassigned", root.to_str()), Some(linked.id.as_str()));
+        assert_eq!(board_project_root(&db, &home, &linked.id).unwrap(), Some(root));
+        let cwd = board_project_root(&db, &home, &standalone.id).unwrap();
+        assert!(cwd.is_none());
+        let task = create_board_task(&mut db, "记录计划", "", Some(standalone.id.clone()), cwd.as_deref(), None).unwrap();
+        let sources = task_sources(&db).unwrap();
+        assert_eq!(sources[0].note_id, task.note_id);
+        assert_eq!(sources[0].project_id.as_deref(), Some(standalone.id.as_str()));
     }
 
     #[test]
