@@ -23,7 +23,10 @@ try {
     $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $eventJson | & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -SyncDirectory $testRoot
     if (@(Get-ChildItem (Join-Path $testRoot 'queue') -Filter '*.json' -ErrorAction SilentlyContinue).Count -ne 0) { throw 'Disabled hook unexpectedly queued a conversation' }
-    [System.IO.File]::WriteAllText((Join-Path $testRoot 'enabled'), '1')
+    $enabled = Join-Path $testRoot 'enabled'
+    [System.IO.File]::WriteAllText($enabled, '1')
+    $enabledAt = [DateTimeOffset]::Parse($entries[2].timestamp).UtcDateTime.AddSeconds(-1)
+    [System.IO.File]::SetLastWriteTimeUtc($enabled, $enabledAt)
     # The real client keeps the transcript open for writing while Stop hooks run.
     $writer = [System.IO.File]::Open($transcript, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
     try {

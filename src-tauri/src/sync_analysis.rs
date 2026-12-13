@@ -277,6 +277,12 @@ fn network_error(error: reqwest::Error) -> String {
     }
 }
 
+pub(crate) fn import_legacy_credentials() -> Result<(), String> {
+    #[cfg(windows)]
+    credentials::import_legacy()?;
+    Ok(())
+}
+
 #[cfg(windows)]
 mod credentials {
     use super::Config;
@@ -289,15 +295,26 @@ mod credentials {
         },
     };
 
-    fn target() -> Vec<u16> {
-        "com.desktopnotes.stickynotes/ai-daily-summary\0"
-            .encode_utf16()
-            .collect()
-    }
+    const TARGET: &str = "com.zengweisong.conversationboard/ai-analysis\0";
+    const LEGACY_TARGET: &str = "com.desktopnotes.stickynotes/ai-daily-summary\0";
 
     pub fn read() -> Result<Option<Config>, String> {
+        read_from(TARGET)
+    }
+
+    pub fn import_legacy() -> Result<(), String> {
+        if read()?.is_none() {
+            if let Ok(Some(config)) = read_from(LEGACY_TARGET) {
+                write(&config)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_from(name: &str) -> Result<Option<Config>, String> {
+        let target: Vec<_> = name.encode_utf16().collect();
         let mut credential = ptr::null_mut();
-        if unsafe { CredReadW(target().as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
             return if not_found() {
                 Ok(None)
             } else {
@@ -326,7 +343,7 @@ mod credentials {
         if blob.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
             return Err("API 地址、模型名称或密钥过长".into());
         }
-        let mut target = target();
+        let mut target: Vec<_> = TARGET.encode_utf16().collect();
         let credential = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: target.as_mut_ptr(),
@@ -342,7 +359,8 @@ mod credentials {
     }
 
     pub fn clear() -> Result<(), String> {
-        if unsafe { CredDeleteW(target().as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 && !not_found() {
+        let target: Vec<_> = TARGET.encode_utf16().collect();
+        if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 && !not_found() {
             return Err("无法清除 Windows 凭据".into());
         }
         Ok(())

@@ -7,12 +7,15 @@ use tauri::{
 };
 use tauri_plugin_sql::{Migration, MigrationKind};
 
+mod autostart;
 mod chat_sync;
+mod chatgpt_quota;
 mod codex_usage;
 #[cfg(any(windows, test))]
 mod codex_desktop;
 mod codex_dispatch;
 mod codex_projects;
+mod storage;
 mod sync_analysis;
 
 const MIGRATION_1_SQL: &str = concat!(
@@ -314,13 +317,15 @@ fn show_reminder_notification(
 ) -> Result<(), String> {
     use tauri_winrt_notification::Toast;
 
-    let app_id = if tauri::is_dev() {
-        Toast::POWERSHELL_APP_ID.to_string()
-    } else {
-        app.config().identifier.clone()
-    };
+    let app_id = &app.config().identifier;
+    // The portable executable has no installer to register its notification identity.
+    let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey(format!(r"Software\Classes\AppUserModelId\{app_id}"))
+        .map_err(|error| error.to_string())?;
+    let display_name = app.config().product_name.as_deref().unwrap_or("对话看板");
+    key.set_value("DisplayName", &display_name).map_err(|error| error.to_string())?;
     let activation_app = app.clone();
-    Toast::new(&app_id)
+    Toast::new(app_id)
         .title(&title)
         .text1(&details)
         .text2(&context)
@@ -346,17 +351,21 @@ fn show_reminder_notification(
 }
 
 fn main() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().manage(chatgpt_quota::QuotaLogin::default());
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
         restore_main_window(app);
     }));
 
     builder
+        // The legacy snapshot must exist before SQL opens the new database.
+        .plugin(tauri::plugin::Builder::<_, ()>::new("board-storage")
+            .setup(|app, _| storage::initialize(app))
+            .build())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_sql::Builder::default()
-                .add_migrations("sqlite:desktop-notes.db", migrations())
+                .add_migrations(&format!("sqlite:{}", storage::DATABASE_FILE), migrations())
                 .build(),
         )
         .setup(|app| {
@@ -376,14 +385,23 @@ fn main() {
             let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            autostart::get_autostart_enabled,
+            autostart::set_autostart_enabled,
             chat_sync::get_chat_sync_status,
             chat_sync::get_chat_sync_tasks,
             chat_sync::get_chat_task_activity,
+            chatgpt_quota::list_chatgpt_quota_accounts,
+            chatgpt_quota::get_chatgpt_rate_limits,
+            chatgpt_quota::connect_chatgpt_quota_account,
+            chatgpt_quota::open_chatgpt_quota_login,
+            chatgpt_quota::cancel_chatgpt_quota_login,
+            chatgpt_quota::remove_chatgpt_quota_account,
             chat_sync::create_chat_board_task,
             chat_sync::list_chat_board_threads,
             chat_sync::open_chat_board_thread,
             chat_sync::send_chat_board_task,
             chat_sync::refresh_chat_board_dispatches,
+            chat_sync::delete_chat_board_task,
             chat_sync::set_chat_sync_task_archived,
             chat_sync::get_chat_sync_projects,
             chat_sync::create_chat_board_project,

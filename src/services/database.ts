@@ -4,7 +4,7 @@ let databasePromise: Promise<Database> | null = null;
 
 export function getDatabase(): Promise<Database> {
   if (!databasePromise) {
-    databasePromise = Database.load("sqlite:desktop-notes.db").catch((error) => {
+    databasePromise = Database.load("sqlite:conversation-board.db").catch((error) => {
       databasePromise = null;
       console.error("SQLite 初始化失败:", error);
       throw new Error("无法打开本地数据库");

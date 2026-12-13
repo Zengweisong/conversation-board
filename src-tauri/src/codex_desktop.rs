@@ -34,7 +34,7 @@ fn thread_link(thread_id: &str, prompt: Option<&str>) -> Result<reqwest::Url, St
 }
 
 #[cfg(windows)]
-fn open_link(link: &reqwest::Url) -> Result<(), String> {
+pub(crate) fn open_link(link: &reqwest::Url) -> Result<(), String> {
     use std::ptr::null;
     use windows_sys::{
         core::w,

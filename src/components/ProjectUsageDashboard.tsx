@@ -16,6 +16,7 @@ const shareColor = (index: number) => {
 };
 
 interface Props {
+  colors: ReadonlyMap<string, string>;
   projects: readonly CodexProject[];
   tasks: readonly ChatTask[];
   projectIds: ReadonlyMap<number, string>;
@@ -57,7 +58,7 @@ function RequirementResults({ result, error }: Pick<RequirementAnalysisState, "r
   </section>;
 }
 
-export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProject, onBack, onSelect }: Props) {
+export function ProjectUsageDashboard({ colors, projects, tasks, projectIds, initialProject, onBack, onSelect }: Props) {
   const [day, setDay] = useState(() => localDateKey(new Date()));
   const [hoveredProject, setHoveredProject] = useState<string | null>(null);
   const [radarProject, setRadarProject] = useState(initialProject);
@@ -99,9 +100,7 @@ export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProj
     }
   }
   const totals = new Map(projects.map(({ id, name, settings }, index) => {
-    const shade = index % 2 ? "white" : "black";
-    const shadeWeight = 25 + 35 * index / projects.length;
-    const color = index === 0 ? "var(--accent)" : `color-mix(in oklab, var(--accent), ${shade} ${shadeWeight}%)`;
+    const color = colors.get(id) ?? shareColor(index);
     return [id, { id, name: settings.displayName ?? name, color, tokens: 0, hasTokens: false, turns: 0, sessions: 0 }];
   }));
   const linkedProjects = new Map<string, string>();
@@ -180,7 +179,10 @@ export function ProjectUsageDashboard({ projects, tasks, projectIds, initialProj
   const peak = recurring[0]?.count ?? 1;
 
   return <main className="ci-analysis" aria-label="项目用量分析">
-    <button type="button" className="ci-analysis-back" autoFocus onClick={onBack}><ArrowLeft size={16} />返回看板</button>
+    <header className="ci-analysis-heading">
+      <button type="button" className="ci-analysis-back" autoFocus onClick={onBack}><ArrowLeft size={16} />返回看板</button>
+      <h1 className="ci-heading-title">仪表盘</h1>
+    </header>
 
     <div className="ci-analysis-grid">
       <section className="ci-usage ci-analysis-share" aria-label="项目用量占比" aria-busy={usage === null && !usageError}>

@@ -1,19 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Gauge, Minus, Moon, PanelLeftClose, PanelLeftOpen, Settings, Square, X } from "lucide-react";
+import { Gauge, LogOut, Minus, Moon, PanelLeftClose, PanelLeftOpen, Settings, Square, X } from "lucide-react";
+import { AutostartSetting } from "./components/AutostartSetting";
 import { ChatSyncSettings } from "./components/ChatSyncSettings";
+import { ChatGptQuotaAccounts } from "./components/ChatGptQuotaAccounts";
+import { localQuotaAccount, type QuotaAccount } from "./components/ChatGptQuota";
 import { SyncAnalysisSettings } from "./components/SyncAnalysisSettings";
 import { ConversationDashboard } from "./components/ConversationDashboard";
 import { SelectField, type SelectOption } from "./components/SelectField";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { StartupIntro } from "./components/StartupIntro";
 import { ThemeColorPicker } from "./components/ThemeColorPicker";
 import { useCategories } from "./hooks/useCategories";
 import { useNotes } from "./hooks/useNotes";
+import { useBoardRefresh } from "./hooks/useBoardRefresh";
 import { startBackgroundTaskService } from "./services/backgroundTaskService";
-import { loadSettings, saveAppearance, saveCloseAction, saveCodexQuotaVisibility } from "./services/settingsService";
+import { loadSettings, saveAppearance, saveCloseAction, saveLocalQuotaAccount, saveQuotaVisibility } from "./services/settingsService";
 import { themeColorStyle } from "./services/themeColor";
 import type { AppearanceSettings, AppSettings, CloseAction } from "./types/settings";
 import "./styles.css";
@@ -32,14 +37,27 @@ function ConversationBoardApp() {
   const [themeError, setThemeError] = useState("");
   const [quotaBusy, setQuotaBusy] = useState(false);
   const [quotaError, setQuotaError] = useState("");
+  const [quotaAccounts, setQuotaAccounts] = useState<QuotaAccount[]>([]);
+  const includeLocalQuotaAccount = appearance?.includeLocalQuotaAccount ?? false;
+  const managedQuotaAccounts = useMemo(() => includeLocalQuotaAccount
+    ? [localQuotaAccount, ...quotaAccounts] : quotaAccounts, [includeLocalQuotaAccount, quotaAccounts]);
+  const [quotaAccountsError, setQuotaAccountsError] = useState("");
   const [themeColorDraft, setThemeColorDraft] = useState<string | null>();
   const [settingsSession, setSettingsSession] = useState(0);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.matchMedia("(max-width: 899px)").matches);
+  useEffect(() => {
+    const compact = window.matchMedia("(max-width: 899px)");
+    const resize = () => setSidebarCollapsed(compact.matches);
+    compact.addEventListener("change", resize);
+    return () => compact.removeEventListener("change", resize);
+  }, []);
   const [closeBusy, setCloseBusy] = useState(false);
   const [closeError, setCloseError] = useState("");
   const [closeSettingsError, setCloseSettingsError] = useState("");
   const appShell = useRef<HTMLElement>(null);
   const settings = useRef<HTMLDialogElement>(null);
+  const settingsButton = useRef<HTMLButtonElement>(null);
   const closeDialog = useRef<HTMLDialogElement>(null);
   const rememberChoice = useRef<HTMLInputElement>(null);
   const closeAction = useRef<CloseAction>("ask");
@@ -48,10 +66,19 @@ function ConversationBoardApp() {
   const saveDraftBeforeClose = useRef<(() => Promise<boolean>) | null>(null);
   const notes = useNotes(setError);
   const categories = useCategories(setError);
-  const refresh = useCallback(async () => {
+  const readNotes = useCallback(async () => {
     await Promise.all([notes.refresh(), categories.refresh()]);
   }, [notes.refresh, categories.refresh]);
-  useEffect(() => startBackgroundTaskService(refresh, setError), [refresh]);
+  const { status, statusError, refreshStatus, refresh } = useBoardRefresh(readNotes);
+  useEffect(() => startBackgroundTaskService(readNotes, setError), [readNotes]);
+  useEffect(() => {
+    let active = true;
+    void invoke<QuotaAccount[]>("list_chatgpt_quota_accounts").then(
+      (accounts) => { if (active) setQuotaAccounts(accounts); },
+      () => { if (active) setQuotaAccountsError("无法读取已连接的额度账号"); },
+    );
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     const appWindow = getCurrentWindow();
@@ -166,31 +193,6 @@ function ConversationBoardApp() {
     };
   }, [executeClose, requestClose]);
 
-  useEffect(() => {
-    let disposed = false;
-    let busy = false;
-    const poll = async () => {
-      if (busy) return;
-      busy = true;
-      try {
-        await invoke("refresh_chat_board_dispatches").catch(() => undefined);
-        if (!disposed) await refresh();
-      } finally {
-        busy = false;
-      }
-    };
-    void refresh();
-    void poll();
-    const resume = () => void poll();
-    const timer = window.setInterval(resume, 4000);
-    window.addEventListener("focus", resume);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", resume);
-    };
-  }, [refresh]);
-
   if (!appearance) return null;
 
   const appWindow = getCurrentWindow();
@@ -233,20 +235,26 @@ function ConversationBoardApp() {
     }
   }
 
-  async function toggleCodexQuota() {
+  async function toggleQuota(key: "showChatGptQuota" | "showCodexQuota") {
     if (!appearance || quotaBusy) return;
-    const showCodexQuota = !appearance.showCodexQuota;
+    const visible = !appearance[key];
     setQuotaBusy(true);
     setQuotaError("");
     try {
-      await saveCodexQuotaVisibility(showCodexQuota);
+      await saveQuotaVisibility(key, visible);
       settingsRevision.current++;
-      setAppearance((current) => current && { ...current, showCodexQuota });
+      setAppearance((current) => current && { ...current, [key]: visible });
     } catch {
-      setQuotaError("保存 Codex 额度显示设置失败，请重试");
+      setQuotaError("保存额度显示设置失败，请重试");
     } finally {
       setQuotaBusy(false);
     }
+  }
+
+  async function setLocalQuotaAccount(included: boolean) {
+    await saveLocalQuotaAccount(included);
+    settingsRevision.current++;
+    setAppearance((current) => current && { ...current, includeLocalQuotaAccount: included });
   }
 
   async function updateSavedTheme(original: string, replacement: string | null) {
@@ -279,12 +287,19 @@ function ConversationBoardApp() {
   return <main ref={appShell} className={`app-shell view-insights ${darkMode ? "theme-dark" : "theme-light"} font-size-${appearance.fontSize} ${appearance.minimalMode ? "minimal-mode" : ""}`}
     style={{ display: "flex", flexDirection: "column", padding: 0, ...themeColorStyle(themeColor, darkMode) }}>
     <header className="ci-window-bar" data-tauri-drag-region>
+      <div className="ci-brand" data-tauri-drag-region>
+        <svg viewBox="0 0 28 28" width="26" height="26" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="8" fill="currentColor" />
+          <path d="M7 8.5h.2M7 14h.2M7 19.5h.2M11.5 8.5H21M11.5 14H19M11.5 19.5H16" stroke="var(--accent-ink)" strokeWidth="2.3" strokeLinecap="round" />
+        </svg>
+        对话看板
+      </div>
       <button type="button" className="ci-sidebar-toggle" aria-label={sidebarAction} title={sidebarAction}
         aria-expanded={!sidebarCollapsed} aria-controls="ci-project-sidebar"
         onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}>
         {sidebarCollapsed ? <PanelLeftOpen size={17} aria-hidden="true" /> : <PanelLeftClose size={17} aria-hidden="true" />}
       </button>
-      <button type="button" className="ci-window-settings" aria-label="设置" title="设置"
+      <button ref={settingsButton} type="button" className="ci-window-settings" aria-label="设置" title="设置"
         aria-haspopup="dialog" aria-controls="ci-settings-dialog" onClick={openSettings}>
         <Settings size={15} aria-hidden="true" />
       </button>
@@ -296,23 +311,21 @@ function ConversationBoardApp() {
     </header>
     <div className="content-viewport" style={{ flex: 1 }}>
       <ConversationDashboard notes={notes.notes} categories={categories.categories}
-        sidebarCollapsed={sidebarCollapsed} showCodexQuota={appearance.showCodexQuota} onNotesChanged={refresh}
+        loadingNotes={notes.loading} sync={status} syncError={statusError}
+        showArchived={showArchived} onExitArchive={() => { setShowArchived(false); settingsButton.current?.focus(); }}
+        sidebarCollapsed={sidebarCollapsed} showCodexQuota={appearance.showCodexQuota}
+        showChatGptQuota={appearance.showChatGptQuota} quotaAccounts={managedQuotaAccounts} onNotesChanged={refresh}
         appAlert={error && <div className="ci-error" role="alert">
           {error} <button type="button" onClick={() => setError("")}>关闭提示</button>
         </div>}
         onEdit={notes.editContent} saveDraftBeforeClose={saveDraftBeforeClose} />
     </div>
     <StartupIntro />
-    <dialog id="ci-settings-dialog" ref={settings} aria-label="设置" onClose={() => setThemeColorDraft(undefined)}>
-      <div className="ci-setting-field">
-        <div className="ci-settings-heading">
-          <span>外观</span>
-          <form method="dialog">
-            <button type="submit" className="ci-settings-close" aria-label="关闭设置" title="关闭设置">
-              <X size={16} aria-hidden="true" />
-            </button>
-          </form>
-        </div>
+    <SettingsDialog dialogRef={settings} onClose={() => setThemeColorDraft(undefined)} onOpenArchive={() => {
+      settings.current?.close();
+      setShowArchived(true);
+    }} panels={{
+      appearance: <div className="ci-setting-field">
         <div className="ci-theme-mode">
           <Moon size={15} aria-hidden="true" />
           <span id="ci-dark-mode-label">深色模式</span>
@@ -320,30 +333,49 @@ function ConversationBoardApp() {
             aria-checked={darkMode} disabled={themeBusy}
             onClick={() => void updateAppearance({ darkMode: !darkMode, themeColor: savedColor, savedThemeColors })}><span /></button>
         </div>
-        <div className="ci-theme-mode">
-          <Gauge size={15} aria-hidden="true" />
-          <span id="ci-codex-quota-label">显示 Codex 额度</span>
-          <button type="button" role="switch" className="chat-sync-switch" aria-labelledby="ci-codex-quota-label"
-            aria-checked={appearance.showCodexQuota} disabled={quotaBusy}
-            onClick={() => void toggleCodexQuota()}><span /></button>
-        </div>
-        {quotaError && <p className="chat-sync-error" role="alert">{quotaError}</p>}
         <ThemeColorPicker key={settingsSession} color={themeColor} savedColor={savedColor}
           savedThemeColors={savedThemeColors} busy={themeBusy} onPreview={setThemeColorDraft}
           onCancelPreview={() => setThemeColorDraft(undefined)}
           onSave={() => void applyThemeColor(themeColor)} onUseSaved={(color) => void applyThemeColor(color)}
           onUpdateSaved={updateSavedTheme} />
         {themeError && <p className="chat-sync-error" role="alert">{themeError}</p>}
-      </div>
-      <ChatSyncSettings />
-      <SyncAnalysisSettings />
-      <div className="ci-setting-field">
-        <label htmlFor="ci-close-action">关闭窗口时</label>
-        <SelectField id="ci-close-action" label="关闭窗口时" variant="form" inline value={appearance.closeAction}
-          options={closeActionOptions} disabled={closeBusy} onChange={(action) => void changeCloseAction(action)} />
+      </div>,
+      quota: <>
+        <div className="ci-setting-field">
+          <div className="ci-theme-mode">
+            <Gauge size={15} aria-hidden="true" />
+            <span id="ci-chatgpt-quota-label">显示左下角 ChatGPT 额度</span>
+            <button type="button" role="switch" className="chat-sync-switch" aria-labelledby="ci-chatgpt-quota-label"
+              aria-checked={appearance.showChatGptQuota} disabled={quotaBusy}
+              onClick={() => void toggleQuota("showChatGptQuota")}><span /></button>
+          </div>
+          <div className="ci-theme-mode">
+            <Gauge size={15} aria-hidden="true" />
+            <span id="ci-codex-quota-label">显示卡片 Codex 额度</span>
+            <button type="button" role="switch" className="chat-sync-switch" aria-labelledby="ci-codex-quota-label"
+              aria-checked={appearance.showCodexQuota} disabled={quotaBusy}
+              onClick={() => void toggleQuota("showCodexQuota")}><span /></button>
+          </div>
+          {quotaError && <p className="chat-sync-error" role="alert">{quotaError}</p>}
+        </div>
+        <ChatGptQuotaAccounts accounts={managedQuotaAccounts} loadError={quotaAccountsError} onSetLocalAccount={setLocalQuotaAccount}
+          onConnected={(account) => setQuotaAccounts((current) => [...current, account])}
+          onRemoved={(id) => setQuotaAccounts((current) => current.filter((account) => account.id !== id))} />
+      </>,
+      sync: <div className="ci-setting-field">
+        <ChatSyncSettings status={status} statusError={statusError} refreshStatus={refreshStatus} />
+        <SyncAnalysisSettings />
+      </div>,
+      general: <div className="ci-setting-field">
+        {settingsSession > 0 && <AutostartSetting key={settingsSession} />}
+        <div className="ci-close-setting">
+          <label htmlFor="ci-close-action"><LogOut size={15} aria-hidden="true" />关闭窗口时</label>
+          <SelectField id="ci-close-action" label="关闭窗口时" variant="form" inline value={appearance.closeAction}
+            options={closeActionOptions} disabled={closeBusy} onChange={(action) => void changeCloseAction(action)} />
+        </div>
         {closeSettingsError && <p className="chat-sync-error" role="alert">{closeSettingsError}</p>}
       </div>
-    </dialog>
+    }} />
     <dialog ref={closeDialog} className="confirm-dialog window-close-dialog ci-close-dialog"
       data-window-close-control aria-labelledby="ci-close-title" aria-describedby="ci-close-message"
       onCancel={(event) => { if (closeInFlight.current) event.preventDefault(); }}>

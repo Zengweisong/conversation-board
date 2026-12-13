@@ -39,12 +39,12 @@ struct QuotaChange {
 struct UsageCache {
     home: PathBuf,
     scanned_at: Option<Instant>,
-    paths: BTreeMap<String, PathBuf>,
+    paths: BTreeMap<String, Vec<PathBuf>>,
     sessions: BTreeMap<String, SessionUsage>,
 }
 
 struct SessionUsage {
-    revision: (u64, Option<SystemTime>),
+    revisions: Vec<Option<(u64, Option<SystemTime>)>>,
     metadata: Option<SessionMetaPayload>,
     turns: BTreeMap<String, TurnUsage>,
 }
@@ -57,33 +57,50 @@ impl UsageCache {
         if self.scanned_at.is_some_and(|time| time.elapsed() < Duration::from_secs(15)) {
             return;
         }
-        let paths = transcript_paths(home);
+        let mut paths = BTreeMap::<String, Vec<PathBuf>>::new();
+        for (session, path) in transcript_paths(home) {
+            paths.entry(session).or_default().push(path);
+        }
         self.sessions.retain(|id, _| paths.get(id) == self.paths.get(id));
         self.paths = paths;
         self.scanned_at = Some(Instant::now());
     }
 
     fn read_session(&mut self, session: &str) -> Option<&SessionUsage> {
-        let path = self.paths.get(session)?;
-        let metadata = path.metadata().ok()?;
-        let revision = (metadata.len(), metadata.modified().ok());
-        if !self.sessions.get(session).is_some_and(|entry| entry.revision == revision) {
-            let (metadata, turns) = read_transcript(BufReader::new(File::open(path).ok()?));
-            self.sessions.insert(session.to_owned(), SessionUsage { revision, metadata, turns });
+        let paths = self.paths.get(session)?;
+        let mut revisions: Vec<_> = paths.iter().map(|path| {
+            path.metadata().ok().map(|meta| (meta.len(), meta.modified().ok()))
+        }).collect();
+        if !self.sessions.get(session).is_some_and(|entry| entry.revisions == revisions) {
+            let mut metadata = None;
+            let mut turns = BTreeMap::<String, TurnUsage>::new();
+            for (path, revision) in paths.iter().zip(&mut revisions) {
+                let Ok(file) = File::open(path) else { *revision = None; continue; };
+                let (header, segment) = read_transcript(BufReader::new(file));
+                metadata = metadata.or(header);
+                for (id, usage) in segment {
+                    // Resumed logs may replay completed turns from an earlier file.
+                    turns.entry(id).and_modify(|earlier| {
+                        earlier.total_tokens = earlier.total_tokens.or(usage.total_tokens);
+                        if earlier.quota_changes.is_empty() {
+                            earlier.quota_changes.clone_from(&usage.quota_changes);
+                        }
+                        earlier.ended_at = earlier.ended_at.or(usage.ended_at);
+                        earlier.activity.skills.extend(usage.activity.skills.iter().cloned());
+                        earlier.activity.agents.extend(usage.activity.agents.iter().cloned());
+                    }).or_insert(usage);
+                }
+            }
+            self.sessions.insert(session.to_owned(), SessionUsage { revisions, metadata, turns });
         }
         self.sessions.get(session)
     }
 
     fn turn(&mut self, home: &Path, session: &str, turn: &str) -> Option<&TurnUsage> {
-        if self.home != home || !self.paths.contains_key(session) {
-            self.refresh_paths(home);
-        }
-        if self.sessions.get(session).is_some_and(|entry| entry.turns.contains_key(turn)) {
+        if self.home == home && self.sessions.get(session).is_some_and(|entry| entry.turns.contains_key(turn)) {
             return self.sessions.get(session)?.turns.get(turn);
         }
-        if !self.paths.get(session).is_some_and(|path| path.is_file()) {
-            self.refresh_paths(home);
-        }
+        self.refresh_paths(home);
         self.read_session(session)?.turns.get(turn)
     }
 }
@@ -171,7 +188,7 @@ pub(crate) fn summarize_sessions(
     Ok(summaries)
 }
 
-fn transcript_paths(home: &Path) -> BTreeMap<String, PathBuf> {
+fn transcript_paths(home: &Path) -> impl Iterator<Item = (String, PathBuf)> {
     let mut paths = BTreeMap::new();
     let mut pending = vec![home.join("archived_sessions"), home.join("sessions")];
     while let Some(dir) = pending.pop() {
@@ -183,13 +200,20 @@ fn transcript_paths(home: &Path) -> BTreeMap<String, PathBuf> {
                 let name = entry.file_name();
                 let Some(stem) = name.to_str().and_then(|name| name.strip_prefix("rollout-"))
                     .and_then(|name| name.strip_suffix(".jsonl")) else { continue };
-                if let Some(session) = stem.len().checked_sub(36).and_then(|start| stem.get(start..)) {
-                    paths.entry(session.to_owned()).or_insert_with(|| entry.path());
-                }
+                let Some(suffix) = stem.len().checked_sub(36).and_then(|start| stem.get(start..)) else { continue; };
+                if paths.contains_key(&name) { continue; }
+                let path = entry.path();
+                // A resumed conversation can use a new filename while keeping its original thread ID.
+                let session = File::open(&path).ok().and_then(|file| {
+                    let mut header = String::new();
+                    BufReader::new(file).read_line(&mut header).ok()?;
+                    session_metadata(&header)?.id.filter(|id| !id.is_empty())
+                }).unwrap_or_else(|| suffix.to_owned());
+                paths.insert(name, (session, path));
             }
         }
     }
-    paths
+    paths.into_values()
 }
 
 pub(crate) fn recent_project_requests(
@@ -257,10 +281,10 @@ pub(crate) struct HistoricalConversation {
 pub(crate) fn completed_conversations(
     home: &Path, candidates: &BTreeMap<String, BTreeSet<String>>,
 ) -> Vec<HistoricalConversation> {
-    let mut history = Vec::new();
     if candidates.is_empty() {
-        return history;
+        return Vec::new();
     }
+    let mut history = BTreeMap::new();
     for (session_id, path) in transcript_paths(home) {
         let Some(turns) = candidates.get(&session_id) else { continue };
         let Ok(file) = File::open(path) else { continue };
@@ -309,7 +333,9 @@ pub(crate) fn completed_conversations(
                     }
                     if let Some((turn_id, Some(request), false)) = current.take() {
                         if let Some(ended_at) = timestamp.as_ref().and_then(|time| time.as_str()?.parse().ok()) {
-                            history.push(HistoricalConversation { session_id: session_id.clone(), turn_id, cwd: cwd.clone(), request, ended_at });
+                            history.entry((session_id.clone(), turn_id.clone())).or_insert_with(|| {
+                                HistoricalConversation { session_id: session_id.clone(), turn_id, cwd: cwd.clone(), request, ended_at }
+                            });
                         }
                     }
                 }
@@ -322,7 +348,7 @@ pub(crate) fn completed_conversations(
             }
         }
     }
-    history
+    history.into_values().collect()
 }
 
 #[derive(Deserialize)]
@@ -342,6 +368,7 @@ struct SessionMeta {
 
 #[derive(Deserialize)]
 struct SessionMetaPayload {
+    id: Option<String>,
     cwd: Option<String>,
     source: Option<serde_json::Value>,
 }
@@ -628,6 +655,40 @@ mod tests {
         assert_eq!(follow_up.date, Some(local_date("2026-11-26T12:01:00Z")));
         assert_eq!((follow_up.total_tokens, follow_up.turns), (Some(30), 1));
         assert!(follow_up.skill_turns.is_empty());
+    }
+
+    #[test]
+    fn finds_usage_in_resumed_logs_for_the_same_conversation() {
+        let home = std::env::temp_dir().join(format!(
+            "conversation-board-resumed-usage-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let active = home.join("sessions");
+        fs::create_dir_all(&active).unwrap();
+        let thread = "11111111-1111-1111-1111-111111111111";
+        let continuation = "22222222-2222-2222-2222-222222222222";
+        let header = |session: &str| serde_json::json!({"type":"session_meta", "payload":{
+            "id":thread, "session_id":session, "cwd":"C:/dev/app"
+        }});
+        let old = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"first"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":80},"last_token_usage":{"total_tokens":80}}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"first"}}"#;
+        let resumed = r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"latest"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":105},"last_token_usage":{"total_tokens":25}}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"latest"}}"#;
+        fs::write(active.join(format!("rollout-{thread}.jsonl")), format!("{}\n{old}\n", header(thread))).unwrap();
+        let mut cache = UsageCache::default();
+        assert_eq!(cache.turn(&home, thread, "first").unwrap().total_tokens, Some(80));
+        fs::write(active.join(format!("rollout-{continuation}.jsonl")), format!("{}\n{old}\n{resumed}\n", header(continuation))).unwrap();
+        cache.scanned_at = None;
+        let latest = cache.turn(&home, thread, "latest").and_then(|usage| usage.total_tokens);
+        let sessions = summarize_sessions(&home, |_, _| None).unwrap();
+        fs::remove_dir_all(&home).unwrap();
+
+        assert_eq!(latest, Some(25));
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, thread);
+        assert_eq!((sessions[0].days[0].total_tokens, sessions[0].days[0].turns), (Some(105), 2));
     }
 
     #[test]

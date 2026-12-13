@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "对话看板",
-  "version": "1.0.0",
-  "identifier": "com.desktopnotes.stickynotes",
+  "version": "1.1.0",
+  "identifier": "com.zengweisong.conversationboard",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1421",
@@ -14,8 +14,8 @@
       {
         "label": "main",
         "title": "对话看板",
-        "width": 1200,
-        "height": 800,
+        "width": 1040,
+        "height": 680,
         "minWidth": 360,
         "minHeight": 480,
         "decorations": false,
@@ -31,7 +31,7 @@
   "plugins": {
     "sql": {
       "preload": [
-        "sqlite:desktop-notes.db"
+        "sqlite:conversation-board.db"
       ]
     }
   },

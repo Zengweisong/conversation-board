@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Layers3, Pencil, Plus, Star, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { FolderClosed, Layers3, Pencil, Plus, Star, X } from "lucide-react";
 import type { CodexProject, ProjectSettings } from "../services/chatInsightsService";
 import { SelectField } from "./SelectField";
 
 interface Props {
+  dashboardLink?: ReactNode;
+  colors: ReadonlyMap<string, string>;
   projects: CodexProject[];
   counts: ReadonlyMap<string, number>;
   descriptions: ReadonlyMap<string, string>;
@@ -16,7 +18,7 @@ interface Props {
   onSetHidden: (id: string, hidden: boolean) => Promise<void>;
 }
 
-export function ConversationProjects({ projects, counts, descriptions, selected, trackedOnly, onSelect, onTrackedOnly, onCreate, onSave, onSetHidden }: Props) {
+export function ConversationProjects({ dashboardLink, colors, projects, counts, descriptions, selected, trackedOnly, onSelect, onTrackedOnly, onCreate, onSave, onSetHidden }: Props) {
   const [editing, setEditing] = useState<{ id: string; displayName: string; tracked: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -107,6 +109,11 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
   }, [undoTargetId, saving, changeVisibility]);
 
   return <section className="ci-projects" aria-label="项目列表">
+    <div className="ci-project-nav">
+      <button type="button" className="ci-project-all" ref={allProjectsButton} aria-pressed={selected === "all"}
+        onClick={() => onSelect("all")}><Layers3 size={17} aria-hidden="true" />{trackedOnly ? "追踪的项目" : "所有项目"}</button>
+      {dashboardLink}
+    </div>
     <header className="ci-projects-heading">
       <h2>项目 <span>{active.length}</span></h2>
       <button type="button" className="ci-project-filter" aria-pressed={trackedOnly}
@@ -117,17 +124,12 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
       <button type="button" ref={undoButton} disabled={saving} aria-keyshortcuts="Control+Z" title="撤销移出（Ctrl+Z）"
         onClick={() => void changeVisibility(undoTarget.id, false)}>撤销</button>
     </div>}
-    <button type="button" className="ci-project-all" ref={allProjectsButton} aria-pressed={selected === "all"}
-      onClick={() => onSelect("all")}><Layers3 size={14} aria-hidden="true" />{trackedOnly ? "追踪的项目" : "所有项目"}</button>
     <ul className="ci-project-list">
       {visible.map(({ id, name, rootPaths, settings }) => {
         const label = settings.displayName ?? name;
         const description = descriptions.get(id);
         const accessibleLabel = description ? `${label} · ${description}` : label;
         return <li key={id} className={selected === id ? "selected" : ""}>
-          <button type="button" className="ci-project-track" title={settings.tracked ? "取消追踪" : "添加追踪"}
-            aria-label={`追踪项目 ${accessibleLabel}`} aria-pressed={settings.tracked} aria-disabled={saving || undefined}
-            onClick={() => void toggleTracking(id)}><Star size={14} aria-hidden="true" /></button>
           <button type="button" className="ci-project-select" aria-pressed={selected === id}
             aria-keyshortcuts="Delete" title={description ?? (rootPaths.join("\n") || name)}
             onClick={() => onSelect(selected === id ? "all" : id)}
@@ -136,10 +138,15 @@ export function ConversationProjects({ projects, counts, descriptions, selected,
               event.preventDefault();
               void changeVisibility(id, true);
             }}>
+            <FolderClosed size={16} color={colors.get(id)} aria-hidden="true" />
             <span className="ci-project-label">{label}</span>
-            <small>{counts.get(id) ?? 0} 项</small>
+            {settings.tracked && <Star className="ci-tracked-mark" size={12} aria-hidden="true" />}
+            <small>{counts.get(id) ?? 0}<span className="sr-only"> 项</span></small>
           </button>
           <div className="ci-project-row-actions">
+            <button type="button" className="ci-project-track" title={settings.tracked ? "取消追踪" : "添加追踪"}
+              aria-label={`追踪项目 ${accessibleLabel}`} aria-pressed={settings.tracked} aria-disabled={saving || undefined}
+              onClick={() => void toggleTracking(id)}><Star size={14} aria-hidden="true" /></button>
             <button type="button" className="ci-project-edit" title="编辑项目"
               aria-label={`编辑项目 ${accessibleLabel}`} disabled={saving}
               onClick={() => {

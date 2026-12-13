@@ -94,6 +94,8 @@ export function normalizeSettings(value: unknown): AppSettings {
     themeColor: themeColor ?? (typeof saved.darkMode === "boolean" ? null : legacyColor),
     savedThemeColors,
     showCodexQuota: booleanValue(saved.showCodexQuota, DEFAULT_SETTINGS.showCodexQuota),
+    showChatGptQuota: booleanValue(saved.showChatGptQuota, DEFAULT_SETTINGS.showChatGptQuota),
+    includeLocalQuotaAccount: booleanValue(saved.includeLocalQuotaAccount, DEFAULT_SETTINGS.includeLocalQuotaAccount),
     alwaysOnTop: booleanValue(saved.alwaysOnTop, DEFAULT_SETTINGS.alwaysOnTop),
     launchOnStartup: booleanValue(saved.launchOnStartup, DEFAULT_SETTINGS.launchOnStartup),
     showOnStartup: booleanValue(saved.showOnStartup, DEFAULT_SETTINGS.showOnStartup),
@@ -210,6 +212,10 @@ export async function saveCloseAction(closeAction: CloseAction): Promise<void> {
   }
 }
 
-export async function saveCodexQuotaVisibility(showCodexQuota: boolean): Promise<void> {
-  await patchSettings({ showCodexQuota });
+export async function saveQuotaVisibility(key: "showChatGptQuota" | "showCodexQuota", visible: boolean): Promise<void> {
+  await patchSettings({ [key]: visible });
+}
+
+export async function saveLocalQuotaAccount(included: boolean): Promise<void> {
+  await patchSettings({ includeLocalQuotaAccount: included });
 }

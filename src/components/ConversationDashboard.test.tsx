@@ -5,11 +5,17 @@ import { afterEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { insightNote, insightSources } from "../../tests/chatInsightsFixtures";
 import { ConversationDashboard } from "./ConversationDashboard";
+import { localQuotaAccount, type QuotaAccount } from "./ChatGptQuota";
 import { localDateKey } from "../services/noteDateService";
 import type { CodexSessionUsage } from "../services/chatInsightsService";
 import type { Note } from "../types/note";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+// CodeMirror measures text ranges asynchronously. jsdom has no layout engine.
+if (!Range.prototype.getClientRects) {
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [] });
+  Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => new DOMRect() });
+}
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: Root;
 let container: HTMLDivElement;
@@ -163,18 +169,28 @@ const enterTaskContent = (form: HTMLFormElement, content: string) => act(async (
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, content);
   field.dispatchEvent(new Event("input", { bubbles: true }));
 });
-async function render(readManualNotes: () => Note[] = () => [], completedAt: string | null = null, showCodexQuota = true) {
+async function render(readManualNotes: () => Note[] = () => [], completedAt: string | null = null, showCodexQuota = true,
+  accountQuota?: { showChatGptQuota?: boolean; quotaAccounts?: QuotaAccount[] }) {
   container = document.createElement("div"); document.body.append(container); root = createRoot(container);
   const onEdit = vi.fn().mockResolvedValue(true);
   let setSidebarCollapsed!: (collapsed: boolean) => void;
+  let setQuotaAccounts!: (accounts: QuotaAccount[]) => void;
+  let openArchive!: () => void;
   const initialNotes = [insightNote(1, { title: "整理接口文档" }), insightNote(2, { title: "登录功能", status: "doing" }),
     insightNote(3, { title: "看板设计", completed: true, status: "completed", completedAt }),
     insightNote(4, { title: "手动事项" })];
   function Dashboard() {
     const [notes, setNotes] = useState(() => [...initialNotes, ...readManualNotes()]);
     const [sidebarCollapsed, setCollapsed] = useState(false);
+    const [quotaAccounts, setAccounts] = useState(accountQuota?.quotaAccounts);
+    const [showArchived, setShowArchived] = useState(false);
     setSidebarCollapsed = setCollapsed;
+    setQuotaAccounts = setAccounts;
+    openArchive = () => setShowArchived(true);
     return <ConversationDashboard notes={notes} categories={[]} sidebarCollapsed={sidebarCollapsed} showCodexQuota={showCodexQuota}
+      sync={{ enabled: true, pending: 2, failed: 0, lastError: null }}
+      showChatGptQuota={accountQuota?.showChatGptQuota} quotaAccounts={quotaAccounts}
+      showArchived={showArchived} onExitArchive={() => setShowArchived(false)}
       onNotesChanged={async () => setNotes([...initialNotes, ...readManualNotes()])}
       onEdit={async (id, input) => {
         const saved = await onEdit(id, input);
@@ -183,23 +199,33 @@ async function render(readManualNotes: () => Note[] = () => [], completedAt: str
       }} />;
   }
   await act(async () => root.render(<Dashboard />));
-  return { onEdit, setSidebarCollapsed };
+  return { onEdit, setSidebarCollapsed, setQuotaAccounts, openArchive };
 }
 function mockRecords(duplicateNames = false, sources = insightSources, usage: CodexSessionUsage[] = []) {
-  const archived = new Set<number>();
+  const deleted = new Set<number>();
+  const archived = new Set(sources.filter(({ archived }) => archived).map(({ noteId }) => noteId));
   const projects = [
     { id: "app", name: "开发工具", rootPaths: ["C:/dev/app"], hidden: false, settings: { displayName: null as string | null, tracked: false } },
     { id: "empty", name: duplicateNames ? "开发工具" : "还没有事项的项目",
       rootPaths: [duplicateNames ? "C:/dev/app" : "C:/dev/empty"], hidden: false, settings: { displayName: null as string | null, tracked: false } }
   ];
   vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === "get_chat_sync_tasks") return sources.map((source) => ({ ...source, archived: archived.has(source.noteId) }));
+    if (command === "get_chat_sync_tasks") return sources.filter((source) => !deleted.has(source.noteId))
+      .map((source) => ({ ...source, archived: archived.has(source.noteId) }));
     if (command === "get_chat_task_activity") return { skills: [], agents: [] };
+    if (command === "refresh_chat_board_dispatches") return false;
+    if (command === "get_chatgpt_rate_limits") return [];
     if (command === "get_chat_sync_project_usage") return usage;
     if (command === "set_chat_sync_task_archived") {
-      const { noteId, archived: shouldArchive } = args as { noteId: number; archived: boolean };
-      if (shouldArchive) archived.add(noteId);
+      const { noteId, archived: next } = args as { noteId: number; archived: boolean };
+      if (next) archived.add(noteId);
       else archived.delete(noteId);
+      return;
+    }
+    if (command === "delete_chat_board_task") {
+      const { noteId } = args as { noteId: number };
+      if (!archived.has(noteId)) throw Error("请先归档事项，再永久删除");
+      deleted.add(noteId);
       return;
     }
     if (command === "get_chat_sync_projects") return { projects, sessionProjects: { "session-a": "app", "session-b": "app" } };
@@ -275,6 +301,81 @@ it("keeps the sidebar mounted for the transition while blocking interaction when
   expect(sidebar.hasAttribute("inert")).toBe(false);
   expect(sidebar.hasAttribute("aria-hidden")).toBe(false);
   expect(project.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("refreshes the sidebar account quota and retains the last snapshot when a refresh fails", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 2, 12));
+  mockRecords();
+  const native = vi.mocked(invoke).getMockImplementation()!;
+  const resetsAt = new Date(2026, 11, 2, 15, 30).getTime() / 1000;
+  const quota = vi.fn().mockResolvedValueOnce([
+    { usedPercent: 20, windowDurationMins: 300, resetsAt },
+    { usedPercent: 5, windowDurationMins: 10080, resetsAt: null }
+  ]).mockResolvedValueOnce([
+    { usedPercent: 30, windowDurationMins: 300, resetsAt }
+  ]).mockRejectedValue("quota unavailable");
+  vi.mocked(invoke).mockImplementation((command, args) =>
+    command === "get_chatgpt_rate_limits" ? quota() : native(command, args));
+  const { setSidebarCollapsed } = await render(undefined, null, true, { quotaAccounts: [localQuotaAccount] });
+  const panel = container.querySelector("#ci-project-sidebar .ci-account-quota")!;
+  const meter = (label: string) => panel.querySelector<HTMLElement>(`[role="meter"][aria-label="${label}剩余额度"]`);
+  expect(meter("5 小时")?.getAttribute("aria-valuenow")).toBe("80");
+  expect(meter("7 天")?.getAttribute("aria-valuenow")).toBe("95");
+  expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  await act(async () => meter("5 小时")?.focus());
+  const tipId = meter("5 小时")?.getAttribute("aria-describedby");
+  expect(tipId && document.getElementById(tipId)?.textContent).toBe("3 小时 30 分钟后重置");
+
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(tipId && document.getElementById(tipId)?.textContent).toBe("3 小时 29 分钟后重置");
+  expect(meter("5 小时")?.getAttribute("aria-valuenow")).toBe("70");
+  expect(meter("7 天")).toBeNull();
+  await act(async () => meter("5 小时")?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  await act(async () => panel.querySelector("button")!.click());
+  expect(panel.querySelector('[role="status"]')?.textContent).toBe("刷新失败，显示上次数据");
+  expect(meter("5 小时")?.getAttribute("aria-valuenow")).toBe("70");
+  await act(async () => setSidebarCollapsed(true));
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(quota).toHaveBeenCalledTimes(3);
+});
+
+it("reads only added quota accounts and stops refreshing the local account after removal", async () => {
+  vi.useFakeTimers();
+  mockRecords();
+  const native = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command !== "get_chatgpt_rate_limits") return native(command, args);
+    const { accountId } = args as { accountId: string | null };
+    if (accountId === "work") throw "账号授权已过期";
+    return [{ usedPercent: accountId === "personal" ? 75 : 20, windowDurationMins: 300, resetsAt: null }];
+  });
+  const { setQuotaAccounts } = await render(undefined, null, false);
+  const reads = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === "get_chatgpt_rate_limits");
+  const panel = container.querySelector<HTMLButtonElement>(".ci-account-quota button")!;
+  expect(panel.disabled).toBe(true);
+  expect(reads()).toHaveLength(0);
+
+  const connectedAccounts = [
+    { id: "personal", email: "personal@example.com" }, { id: "work", email: "work@example.com" },
+  ];
+  await act(async () => setQuotaAccounts(connectedAccounts));
+  const account = (label: string) => container.querySelector(`.ci-account-quota section[aria-label="${label}"]`);
+  expect(account(localQuotaAccount.email)).toBeNull();
+  expect(account("personal@example.com")?.querySelector('[role="meter"]')?.getAttribute("aria-valuenow")).toBe("25");
+  expect(account("work@example.com")?.querySelector('[role="status"]')?.textContent).toBe("账号授权已过期");
+  expect(reads().map(([, args]) => args)).toEqual([{ accountId: "personal" }, { accountId: "work" }]);
+
+  await act(async () => setQuotaAccounts([localQuotaAccount, ...connectedAccounts]));
+  expect(account(localQuotaAccount.email)?.querySelector('[role="meter"]')?.getAttribute("aria-valuenow")).toBe("80");
+  expect(invoke).toHaveBeenCalledWith("get_chatgpt_rate_limits", { accountId: null });
+
+  await act(async () => setQuotaAccounts(connectedAccounts));
+  const beforeRefresh = reads().length;
+  await act(async () => vi.advanceTimersByTimeAsync(60_000));
+  expect(account(localQuotaAccount.email)).toBeNull();
+  expect(reads().slice(beforeRefresh).map(([, args]) => args)).toEqual([{ accountId: "personal" }, { accountId: "work" }]);
 });
 it("tracks a project from its row and adds another directly from the tracked view", async () => {
   mockRecords(); await render();
@@ -427,7 +528,9 @@ it("shows the matching turn's token use and observed quota changes on the card",
       }
     })));
   });
-  await render();
+  await render(undefined, null, true, { showChatGptQuota: false });
+  expect(container.querySelector(".ci-account-quota")).toBeNull();
+  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "get_chatgpt_rate_limits")).toBe(false);
   const usage = container.querySelector('[aria-label="编辑：整理接口文档"]')?.closest(".ci-task")?.querySelector(".ci-task-usage");
   expect(usage?.querySelector(".ci-task-token-usage strong")?.textContent).toBe("1152.3万 Token");
   expect(usage?.querySelector(".ci-task-token-usage")?.getAttribute("title")).toContain("11,522,554 Token");
@@ -444,7 +547,7 @@ it("shows a completed conversation and its tokens with quota hidden", async () =
   const title = "这个页面为什么有两列？";
   mockRecords(false, [...insightSources, {
     noteId: 7, sessionId: "question-only", evidence: title, conversation: true,
-    syncedAt: new Date().toISOString(), archived: false,
+    syncedAt: new Date().toISOString(),
     codexUsage: { totalTokens: 240, quotaChanges: [{ windowMinutes: 300, percentagePoints: 5 }] }
   }]);
   await render(() => [insightNote(7, { title, completed: true, status: "completed" })], null, false);
@@ -455,13 +558,14 @@ it("shows a completed conversation and its tokens with quota hidden", async () =
   expect(card?.querySelector(".ci-task-kind svg")?.getAttribute("width")).toBe("12");
   expect(card?.querySelector(".ci-task-token-usage strong")?.textContent).toBe("240 Token");
   expect(card?.querySelector('[role="meter"]')).toBeNull();
+  expect(container.querySelector(".ci-account-quota")).not.toBeNull();
   expect(card?.querySelector('[title="在 Codex 中查看"]')).not.toBeNull();
 });
 it("shows a long conversation prompt once on the timeline and keeps it in the editor", async () => {
   const request = "计划开发一个应用。\n".repeat(15);
   const title = request.replace(/\s+/g, " ").slice(0, 52) + "…";
   mockRecords(false, [{ noteId: 7, sessionId: "session-a", evidence: request,
-    conversation: true, syncedAt: null, archived: false }]);
+    conversation: true, syncedAt: null }]);
   await render(() => [insightNote(7, { title, completed: true, status: "completed" })]);
   const card = record(title)!;
   expect(card.querySelector(".ci-task-open strong")?.textContent).toBe(title);
@@ -508,39 +612,66 @@ it("opens the editor from the card surface and provides its synced evidence", as
   expect(editor.isConnected).toBe(false);
   expect(document.activeElement).toBe(card.querySelector(".ci-task-open"));
 });
-it("archives a completed card, keeps it archived after reopening the board, and restores it", async () => {
-  mockRecords(); await render();
-  const archive = () => container.querySelector<HTMLButtonElement>('[aria-label="归档事项 看板设计"]');
-  const archiveView = () => container.querySelector<HTMLButtonElement>(".ci-archive-toggle")!;
-  vi.mocked(invoke).mockRejectedValueOnce("保存归档失败");
-  await act(async () => archive()!.click());
-  expect(container.querySelector('[role="alert"]')?.textContent).toContain("保存归档失败");
-  expect(archive()).not.toBeNull();
+it("archives and restores cards and only allows permanent deletion from the archive after confirmation", async () => {
+  mockRecords(false, insightSources.map((source) => ({ ...source, archived: source.noteId === 1 })));
+  const { openArchive } = await render();
+  const archive = () => record("看板设计")!.querySelector<HTMLButtonElement>('[title="归档事项"]')!;
+  expect(record("看板设计")?.querySelector('[title="删除事项"]')).toBeNull();
+  expect(container.querySelector(".ci-toolbar")?.textContent).not.toContain("已归档");
+  expect(record("整理接口文档")).toBeUndefined();
+  await act(async () => archive().click());
+  expect(record("看板设计")).toBeUndefined();
+  await act(async () => openArchive());
+  expect(record("整理接口文档")).toBeTruthy();
+  const back = container.querySelector<HTMLButtonElement>(".ci-archive-back")!;
+  expect(document.activeElement).toBe(back);
+  const restore = record("看板设计")!.querySelector<HTMLButtonElement>('[title="恢复事项"]')!;
+  await act(async () => restore.click());
+  expect(record("看板设计")).toBeUndefined();
+  await act(async () => back.click());
+  expect(archive()).toBeTruthy();
+  await act(async () => archive().click());
+  await act(async () => openArchive());
+  const remove = record("看板设计")!.querySelector<HTMLButtonElement>('[title="删除事项"]')!;
+  const dialog = container.querySelector<HTMLDialogElement>(".ci-delete-dialog")!;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const [cancel, confirm] = dialog.querySelectorAll("button");
+  await act(async () => remove.click());
+  expect(dialog.open).toBe(true);
+  expect(dialog.textContent).toContain("看板设计");
+  expect(dialog.textContent).toContain("删除后无法恢复");
+  expect(document.activeElement).toBe(cancel);
+  expect(invoke).not.toHaveBeenCalledWith("delete_chat_board_task", { noteId: 3 });
+  await act(async () => cancel.click());
+  expect(dialog.open).toBe(false);
+  expect(document.activeElement).toBe(remove);
+  expect(record("看板设计")).not.toBeNull();
 
-  archive()!.focus();
-  await act(async () => archive()!.click());
-  expect(invoke).toHaveBeenLastCalledWith("set_chat_sync_task_archived", { noteId: 3, archived: true });
-  expect(archive()).toBeNull();
-  expect(archiveView().textContent).toBe("已归档 1");
-  expect(document.activeElement).toBe(archiveView());
+  await act(async () => remove.click());
+  vi.mocked(invoke).mockRejectedValueOnce("删除失败");
+  await act(async () => confirm.click());
+  expect(dialog.querySelector('[role="alert"]')?.textContent).toContain("删除失败");
+  expect(dialog.open).toBe(true);
+  expect(record("看板设计")).not.toBeNull();
+  await act(async () => confirm.click());
+  expect(invoke).toHaveBeenCalledWith("delete_chat_board_task", { noteId: 3 });
+  expect(dialog.open).toBe(false);
+  expect(record("看板设计")).toBeUndefined();
+  expect(document.activeElement).toBe(container.querySelector(".ci-records"));
 
   await act(async () => root.unmount());
   container.remove();
-  await render();
-  expect(archive()).toBeNull();
-  await act(async () => archiveView().click());
-  expect(container.querySelector('[aria-label="归档记录"] .ci-task')?.textContent).toContain("已经完成看板设计");
-  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="恢复事项 看板设计"]')!.click());
-  expect(invoke).toHaveBeenLastCalledWith("set_chat_sync_task_archived", { noteId: 3, archived: false });
-  expect(container.textContent).toContain("暂无归档事项");
-  await act(async () => archiveView().click());
-  expect(record("看板设计")?.contains(archive())).toBe(true);
+  const reopened = await render();
+  await act(async () => reopened.openArchive());
+  expect(record("看板设计")).toBeUndefined();
+  expect(timelineTitles()).toEqual(["整理接口文档"]);
 });
 it("adds its first item from the toolbar of the selected project", async () => {
   mockRecords();
   const native = vi.mocked(invoke).getMockImplementation()!;
   const manual: Note[] = [];
-  const source = { noteId: 5, sessionId: "", evidence: "", syncedAt: "2026-11-19T00:00:00Z", archived: false, manual: true, projectId: "empty" };
+  const source = { noteId: 5, sessionId: "", evidence: "", syncedAt: "2026-11-19T00:00:00Z", manual: true, projectId: "empty" };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "get_chat_sync_tasks") return manual.length ? [source] : [];
     if (command === "create_chat_board_task") {
@@ -579,7 +710,7 @@ it("closes a blank composer and saves a filled one without overriding the clicke
   const native = vi.mocked(invoke).getMockImplementation()!;
   const manual: Note[] = [];
   const source = { noteId: 5, sessionId: "", evidence: "", syncedAt: "2026-11-19T00:00:00Z",
-    archived: false, manual: true, projectId: "empty" };
+    manual: true, projectId: "empty" };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "create_chat_board_task") {
       const { title, details } = args as { title: string; details: string };
@@ -632,7 +763,7 @@ it("retains composer text after an outside save fails and avoids submitting twic
   let rejectSave!: (reason: Error) => void;
   const pending = new Promise<never>((_, reject) => { rejectSave = reject; });
   const save = vi.fn().mockReturnValueOnce(pending).mockResolvedValue({
-    noteId: 5, sessionId: "", evidence: "", syncedAt: null, archived: false, manual: true, projectId: null
+    noteId: 5, sessionId: "", evidence: "", syncedAt: null, manual: true, projectId: null
   });
   vi.mocked(invoke).mockImplementation((command, args) =>
     command === "create_chat_board_task" ? save(args) : native(command, args));
@@ -657,7 +788,7 @@ it("adds a pending item, sends it in a new conversation, or lets the user choose
   mockRecords();
   const native = vi.mocked(invoke).getMockImplementation()!;
   const manual: Note[] = [];
-  const source = { noteId: 5, sessionId: "", evidence: "", syncedAt: "2026-11-19T00:00:00Z", archived: false, manual: true, projectId: "app",
+  const source = { noteId: 5, sessionId: "", evidence: "", syncedAt: "2026-11-19T00:00:00Z", manual: true, projectId: "app",
     dispatchThreadId: "", dispatchState: null as "running" | "completed" | null };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "create_chat_board_task") {
@@ -762,7 +893,7 @@ it.each([
   const native = vi.mocked(invoke).getMockImplementation()!;
   let created: Note | undefined;
   const source = { noteId: 5, sessionId: "", evidence: "", syncedAt: "2026-11-19T00:00:00Z",
-    archived: false, manual: true, projectId: "app" };
+    manual: true, projectId: "app" };
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     if (command === "create_chat_board_task") {
       const { title, details } = args as { title: string; details: string };
@@ -901,6 +1032,26 @@ it("shows all records on a single timeline without status buttons", async () => 
   expect(record("整理接口文档")?.querySelector(".ci-send-buttons")).not.toBeNull();
   expect(record("登录功能")?.querySelector(".ci-send-buttons")).toBeNull();
 });
+it("toggles all records in one date group independently of other dates", async () => {
+  mockRecords(false, [...insightSources, { ...insightSources[0], noteId: 7 }]);
+  await render(() => [insightNote(7, { title: "同一天的记录" })]);
+
+  const toggle = record("整理接口文档")!.closest(".ci-timeline-day")!.querySelector<HTMLButtonElement>("h2 button")!;
+  const list = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+  expect(list.contains(record("整理接口文档")!)).toBe(true);
+  expect(list.contains(record("同一天的记录")!)).toBe(true);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(list.hasAttribute("inert")).toBe(false);
+
+  await act(async () => toggle.click());
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(list.hasAttribute("inert")).toBe(true);
+  expect(record("登录功能")?.closest(".ci-timeline-list")?.hasAttribute("inert")).toBe(false);
+
+  await act(async () => toggle.click());
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(list.hasAttribute("inert")).toBe(false);
+});
 it("filters tasks by text and provides a reset when nothing matches", async () => {
   mockRecords(); await render();
   const search = container.querySelector<HTMLInputElement>('[aria-label="搜索对话事项"]')!;
@@ -963,14 +1114,26 @@ it("only edits the title and notes of a completed item and keeps its status and 
   expect(document.activeElement).toBe(open);
   expect(onEdit).toHaveBeenCalledTimes(2);
 });
-it("polls while open and stops polling after unmount", async () => {
+it("does not poll an idle dashboard and reloads notes and sources on manual refresh", async () => {
   vi.useFakeTimers(); mockRecords(); await render();
-  expect(invoke).toHaveBeenCalledTimes(3);
-  await act(async () => vi.advanceTimersByTimeAsync(4000));
-  expect(invoke).toHaveBeenCalledTimes(6);
+  const boardReads = () => vi.mocked(invoke).mock.calls.filter(([command]) => command !== "get_chatgpt_rate_limits");
+  expect(boardReads()).toHaveLength(2);
+  await act(async () => vi.advanceTimersByTimeAsync(12_000));
+  expect(boardReads()).toHaveLength(2);
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="刷新对话看板"]')!.click());
+  expect(boardReads()).toHaveLength(4);
+});
+it("checks running deliveries without reloading the board when nothing has changed", async () => {
+  vi.useFakeTimers();
+  mockRecords(false, insightSources.map((source) => ({ ...source, dispatchState: "running" })));
+  await render();
+  const count = (name: string) => vi.mocked(invoke).mock.calls.filter(([command]) => command === name).length;
+  await act(async () => vi.advanceTimersByTimeAsync(8000));
+  expect(count("refresh_chat_board_dispatches")).toBe(3);
+  expect(count("get_chat_sync_tasks")).toBe(1);
   await act(async () => root.unmount());
   await vi.advanceTimersByTimeAsync(8000);
-  expect(invoke).toHaveBeenCalledTimes(6);
+  expect(count("refresh_chat_board_dispatches")).toBe(3);
 });
 it("shows failures and a retry instead of presenting a successful empty board", async () => {
   vi.mocked(invoke).mockRejectedValue(new Error("读取失败")); await render();

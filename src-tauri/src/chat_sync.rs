@@ -24,13 +24,16 @@ impl Drop for ProcessingGuard {
     }
 }
 
-const SCHEMA: &str = "
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS chat_sync_sessions(session TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_sync_cursor_history(session TEXT NOT NULL, cursor INTEGER NOT NULL,
+ PRIMARY KEY(session,cursor)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS chat_sync_events(session TEXT NOT NULL, turn TEXT NOT NULL, PRIMARY KEY(session,turn));
 CREATE TABLE IF NOT EXISTS chat_sync_links(session TEXT NOT NULL, task_key TEXT NOT NULL,
  note_id INTEGER REFERENCES notes(id) ON DELETE SET NULL, PRIMARY KEY(session,task_key));
 CREATE TABLE IF NOT EXISTS chat_sync_history(id INTEGER PRIMARY KEY, batch TEXT NOT NULL, note_id INTEGER NOT NULL,
  before_json TEXT, after_json TEXT NOT NULL, evidence TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_chat_sync_active_note ON chat_sync_history(note_id, id DESC) WHERE undone=0;
 CREATE TABLE IF NOT EXISTS chat_sync_last_analysis(id INTEGER PRIMARY KEY CHECK(id=1),
  processed_at TEXT NOT NULL, project TEXT, changed INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_sync_session_dirs(session TEXT PRIMARY KEY, cwd TEXT NOT NULL);
@@ -136,12 +139,7 @@ struct LastAnalysis {
     project: Option<String>,
     changed: usize,
 }
-#[derive(Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncResult {
-    changed: usize,
-    updated_notes: usize,
-}
+const SYNC_BATCH_SIZE: usize = 16;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -358,7 +356,7 @@ pub async fn send_chat_board_task(
                         finish_board_dispatch(&mut db, note_id, &thread_id, &turn_id, outcome)
                     });
                     if matches!(updated, Ok(true)) {
-                        let _ = app.emit("chat-board-dispatch-changed", ());
+                        let _ = app.emit("chat-board-changed", ());
                     }
                 }
             }
@@ -556,11 +554,7 @@ fn board_project_root(db: &Connection, home: &Path, id: &str) -> Result<Option<P
 }
 
 #[tauri::command]
-pub fn set_chat_sync_task_archived(
-    app: tauri::AppHandle,
-    note_id: i64,
-    archived: bool,
-) -> Result<(), String> {
+pub fn set_chat_sync_task_archived(app: tauri::AppHandle, note_id: i64, archived: bool) -> Result<(), String> {
     let (_, database) = paths(&app)?;
     set_task_archived(&connect(&database)?, note_id, archived)
 }
@@ -575,6 +569,51 @@ fn set_task_archived(db: &Connection, note_id: i64, archived: bool) -> Result<()
     };
     db.execute(sql, [note_id]).map_err(db_error)?;
     Ok(())
+}
+
+#[tauri::command]
+pub fn delete_chat_board_task(app: tauri::AppHandle, note_id: i64) -> Result<(), String> {
+    let (_, database) = paths(&app)?;
+    delete_board_task(&mut connect(&database)?, note_id)
+}
+
+fn delete_board_task(db: &mut Connection, note_id: i64) -> Result<(), String> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+    let archived = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_sync_archived_tasks WHERE note_id=notes.id) FROM notes WHERE id=?1",
+        [note_id], |row| row.get::<_, bool>(0),
+    ).optional().map_err(db_error)?;
+    match archived {
+        None => return Ok(()),
+        Some(false) => return Err("请先归档事项，再永久删除".into()),
+        Some(true) => {}
+    }
+    // A dispatched turn with a known ID must not create a replacement card when it finishes.
+    tx.execute(
+        "INSERT OR IGNORE INTO chat_sync_events(session,turn)
+         SELECT thread_id,turn_id FROM chat_board_dispatches WHERE note_id=?1 AND turn_id NOT LIKE 'queued:%'",
+        [note_id],
+    ).map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO chat_sync_history(batch,note_id,after_json,evidence,undone)
+         SELECT thread_id||':'||turn_id,note_id,'{}','',1 FROM chat_board_dispatches
+         WHERE note_id=?1 AND turn_id NOT LIKE 'queued:%'
+           AND NOT EXISTS(SELECT 1 FROM chat_sync_history WHERE batch=thread_id||':'||turn_id)",
+        [note_id],
+    ).map_err(db_error)?;
+    let removed = tx.execute(
+        "DELETE FROM notes WHERE id=?1 AND (EXISTS(SELECT 1 FROM chat_sync_links WHERE note_id=?1)
+          OR EXISTS(SELECT 1 FROM chat_board_manual_tasks WHERE note_id=?1))",
+        [note_id],
+    ).map_err(db_error)?;
+    if removed > 0 {
+        // Keep the processed batch identifiers for history backfill, but remove recoverable content.
+        tx.execute(
+            "UPDATE chat_sync_history SET before_json=NULL,after_json='{}',evidence='',undone=1 WHERE note_id=?1",
+            [note_id],
+        ).map_err(db_error)?;
+    }
+    tx.commit().map_err(db_error)
 }
 
 #[derive(Default, Serialize)]
@@ -815,7 +854,7 @@ fn paths(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String> {
         .path()
         .app_config_dir()
         .map_err(|_| "无法定位应用数据目录")?;
-    Ok((root.join("chat-sync"), root.join("desktop-notes.db")))
+    Ok((root.join("chat-sync"), root.join(crate::storage::DATABASE_FILE)))
 }
 fn connect(path: &Path) -> Result<Connection, String> {
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -968,7 +1007,7 @@ fn install_hook(root: &Path, codex_home: &Path) -> Result<bool, String> {
     if let Some(text) = existing {
         fs::write(
             codex_home.join(format!(
-                "hooks.before-sticky-notes-{}.json",
+                "hooks.before-conversation-board-{}.json",
                 Utc::now().timestamp_millis()
             )),
             text,
@@ -1026,8 +1065,15 @@ pub fn start_chat_sync(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
-            let _ = process_chat_sync(&app).await;
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            let delay = match process_chat_sync(&app).await {
+                Ok(true) => Duration::from_millis(100),
+                Ok(false) => Duration::from_secs(4),
+                Err(error) => {
+                    eprintln!("对话同步失败：{error}");
+                    Duration::from_secs(4)
+                }
+            };
+            tokio::time::sleep(delay).await;
         }
     });
 }
@@ -1079,6 +1125,25 @@ fn turn_processed(db: &Connection, job: &Job) -> Result<bool, String> {
         |row| row.get(0),
     )
     .map_err(db_error)
+}
+
+// The session cursor is a high-water mark, not proof that every earlier turn succeeded.
+// Keep the original evidence boundary even if other turns completed before a retry.
+fn turn_window(db: &Connection, job: &Job) -> Result<Option<(i64, i64)>, String> {
+    if turn_processed(db, job)? {
+        return Ok(None);
+    }
+    let last = job.last_index().ok_or("对话为空")?;
+    let latest = cursor(db, &job.session_id)?;
+    let previous = if last > latest {
+        latest
+    } else {
+        db.query_row(
+            "SELECT COALESCE(MAX(cursor),0) FROM chat_sync_cursor_history WHERE session=?1 AND cursor<?2",
+            params![job.session_id, last], |row| row.get(0),
+        ).map_err(db_error)?
+    };
+    Ok(Some((previous, latest)))
 }
 
 fn requests_task_sync(text: &str) -> bool {
@@ -1307,11 +1372,11 @@ fn record_conversation(
     Ok(())
 }
 
-fn backfill_conversation_records(db: &mut Connection, home: &Path) -> Result<(), String> {
+fn backfill_conversation_records(db: &mut Connection, home: &Path) -> Result<bool, String> {
     const SETTING: &str = "chat-sync-conversation-history-v1";
     if db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)", [SETTING], |row| row.get(0))
         .map_err(db_error)? {
-        return Ok(());
+        return Ok(false);
     }
     let candidates = {
         let mut query = db.prepare(
@@ -1332,16 +1397,19 @@ fn backfill_conversation_records(db: &mut Connection, home: &Path) -> Result<(),
     let mut history = codex_usage::completed_conversations(home, &candidates);
     history.sort_by_key(|record| record.ended_at);
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
+    let mut changed = false;
     for record in history {
         if requests_task_sync(&record.request) {
             continue;
         }
         let ended_at = record.ended_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         record_conversation(&tx, &record.session_id, &record.turn_id, record.cwd.as_deref(), &record.request, &ended_at)?;
+        changed = true;
     }
     tx.execute("INSERT INTO settings(key,value,updated_at) VALUES(?1,'true',?2)",
         params![SETTING, Utc::now().to_rfc3339()]).map_err(db_error)?;
-    tx.commit().map_err(db_error)
+    tx.commit().map_err(db_error)?;
+    Ok(changed)
 }
 
 fn apply(
@@ -1354,11 +1422,10 @@ fn apply(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db_error)?;
-    let previous = cursor(&tx, &job.session_id)?;
-    let last = job.last_index().ok_or("对话为空")?;
-    if last <= previous || turn_processed(&tx, job)? {
+    let Some((previous, latest)) = turn_window(&tx, job)? else {
         return Ok(0);
-    }
+    };
+    let last = job.last_index().ok_or("对话为空")?;
     if actions.len() > 20 {
         return Err("AI 返回过多变更，未应用".into());
     }
@@ -1423,6 +1490,9 @@ fn apply(
             continue;
         } // User deleted this linked task. Never resurrect it.
         let id = linked.flatten();
+        if id.is_some() && last <= latest {
+            return Err("这轮对话早于已同步的记录，未覆盖现有事项，请手动核对".into());
+        }
         let before = match id {
             Some(id) => Some(snapshot(&tx, id)?),
             None => None,
@@ -1566,13 +1636,21 @@ fn apply(
         params![job.session_id, job.turn_id],
     )
     .map_err(db_error)?;
-    tx.execute("INSERT INTO chat_sync_sessions(session,cursor) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET cursor=excluded.cursor",params![job.session_id,last]).map_err(db_error)?;
-    if let Some(cwd) = job.cwd.as_deref().map(str::trim).filter(|path| !path.is_empty()) {
-        tx.execute(
-            "INSERT INTO chat_sync_session_dirs(session,cwd) VALUES(?1,?2)
-             ON CONFLICT(session) DO UPDATE SET cwd=excluded.cwd",
-            params![job.session_id, cwd],
-        ).map_err(db_error)?;
+    // Include the pre-upgrade cursor when advancing an existing session for the first time.
+    let historical = last.min(latest);
+    if historical > 0 {
+        tx.execute("INSERT OR IGNORE INTO chat_sync_cursor_history(session,cursor) VALUES(?1,?2)",
+            params![job.session_id, historical]).map_err(db_error)?;
+    }
+    if last > latest {
+        tx.execute("INSERT INTO chat_sync_sessions(session,cursor) VALUES(?1,?2) ON CONFLICT(session) DO UPDATE SET cursor=excluded.cursor",params![job.session_id,last]).map_err(db_error)?;
+        if let Some(cwd) = job.cwd.as_deref().map(str::trim).filter(|path| !path.is_empty()) {
+            tx.execute(
+                "INSERT INTO chat_sync_session_dirs(session,cwd) VALUES(?1,?2)
+                 ON CONFLICT(session) DO UPDATE SET cwd=excluded.cwd",
+                params![job.session_id, cwd],
+            ).map_err(db_error)?;
+        }
     }
     tx.execute(
         "INSERT INTO chat_sync_last_analysis(id,processed_at,project,changed) VALUES(1,?1,?2,?3)
@@ -1614,10 +1692,9 @@ where
     let job: Job = serde_json::from_str(&raw).map_err(|_| "对话数据格式无效")?;
     validate_job(&job)?;
     let db = connect(database)?;
-    let previous = cursor(&db, &job.session_id)?;
-    if job.last_index().ok_or("对话为空")? <= previous || turn_processed(&db, &job)? {
+    let Some((previous, _)) = turn_window(&db, &job)? else {
         return Ok(0);
-    }
+    };
     let edited = job.code_change.as_ref().is_some_and(|change| change.index > previous);
     let new_user_messages: Vec<_> = job.messages.iter()
         .filter(|message| message.index > previous && message.role == "user").collect();
@@ -1684,15 +1761,16 @@ where
     apply(&mut connect(database)?, &job, actions, &linked, code_title)
 }
 
-async fn process_chat_sync(app: &tauri::AppHandle) -> Result<SyncResult, String> {
+// Return true when there is more work ready, so the worker can skip its idle delay.
+async fn process_chat_sync(app: &tauri::AppHandle) -> Result<bool, String> {
     let (root, database) = paths(app)?;
     if !root.join("enabled").exists()
         || PROCESSING.swap(true, Ordering::AcqRel)
     {
-        return Ok(SyncResult::default());
+        return Ok(false);
     }
     let _guard = ProcessingGuard;
-    // Both executables consume the same queue. The OS releases this lock on exit.
+    // The OS releases the queue lock on exit.
     let queue_lock = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -1701,7 +1779,7 @@ async fn process_chat_sync(app: &tauri::AppHandle) -> Result<SyncResult, String>
         .map_err(|_| "无法锁定对话同步队列")?;
     match queue_lock.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(SyncResult::default()),
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
         Err(_) => return Err("无法锁定对话同步队列".into()),
     }
     update_hook_script(&root)?;
@@ -1709,7 +1787,7 @@ async fn process_chat_sync(app: &tauri::AppHandle) -> Result<SyncResult, String>
         let updated_notes = update_legacy_code_notes(&mut connect(&database)?)?;
         LEGACY_CODE_NOTES_CHECKED.store(true, Ordering::Relaxed);
         if updated_notes > 0 {
-            return Ok(SyncResult { updated_notes, ..SyncResult::default() });
+            let _ = app.emit("chat-board-changed", ());
         }
     }
     if !CONVERSATION_HISTORY_CHECKED.load(Ordering::Relaxed) {
@@ -1718,26 +1796,52 @@ async fn process_chat_sync(app: &tauri::AppHandle) -> Result<SyncResult, String>
             let result = tauri::async_runtime::spawn_blocking(
                 move || backfill_conversation_records(&mut connect(&database)?, &home)
             ).await;
-            if matches!(result, Ok(Ok(()))) {
+            if let Ok(Ok(changed)) = result {
                 CONVERSATION_HISTORY_CHECKED.store(true, Ordering::Relaxed);
+                if changed {
+                    let _ = app.emit("chat-board-changed", ());
+                }
             }
         }
     }
-    let Some(file) = queue_files(&root, "json").into_iter().next() else {
-        return Ok(SyncResult::default());
-    };
-    match process_file(&root, &database, &file).await {
-        Ok(changed) => {
-            fs::remove_file(file).map_err(|_| "无法清理已同步对话")?;
-            let _ = fs::remove_file(root.join("last-error"));
-            Ok(SyncResult { changed, ..SyncResult::default() })
+    let files = queue_files(&root, "json");
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let _ = app.emit("chat-sync-status-changed", ());
+    let result = process_batch(&root, &database, &files).await;
+    // A partial batch may already have committed before a filesystem error.
+    let _ = app.emit("chat-board-changed", ());
+    result
+}
+
+async fn process_batch(root: &Path, database: &Path, files: &[PathBuf]) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    let mut processed = 0;
+    for file in files.iter().take(SYNC_BATCH_SIZE) {
+        if !root.join("enabled").exists() {
+            return Ok(false);
         }
-        Err(error) => {
-            let _ = fs::rename(&file, file.with_extension("failed"));
-            let _ = fs::write(root.join("last-error"), &error);
-            Err(error)
+        match process_file(root, database, file).await {
+            Ok(_) => fs::remove_file(file).map_err(|_| "无法清理已同步对话")?,
+            Err(error) => {
+                if !root.join("enabled").exists() {
+                    return Ok(false);
+                }
+                fs::rename(file, file.with_extension("failed")).map_err(|_| "无法标记同步失败的对话")?;
+                fs::write(root.join("last-error"), error).map_err(|_| "无法保存同步错误")?;
+            }
+        }
+        processed += 1;
+        // Publish progress between slow API calls as well as between full batches.
+        if start.elapsed() >= Duration::from_secs(1) {
+            break;
         }
     }
+    if queue_files(root, "failed").is_empty() {
+        let _ = fs::remove_file(root.join("last-error"));
+    }
+    Ok(processed < files.len())
 }
 
 #[tauri::command]
@@ -2074,7 +2178,7 @@ mod tests {
     }
 
     #[test]
-    fn archiving_tasks_preserves_note_data_and_can_be_reversed() {
+    fn deleting_a_previously_archived_card_removes_content_and_cannot_be_undone() {
         let mut db = db();
         create(&mut db);
         let done = "已经给客户发报价了";
@@ -2088,26 +2192,23 @@ mod tests {
         .unwrap();
         let source = task_sources(&db).unwrap().pop().unwrap();
         let id = source.note_id;
-        let before: String = db.query_row(SNAPSHOT, [id], |row| row.get(0)).unwrap();
-        assert!(serde_json::from_str::<Value>(&before).unwrap()["completed_at"].is_string());
-        assert!(!source.archived);
-
+        assert!(delete_board_task(&mut db, id).is_err());
         set_task_archived(&db, id, true).unwrap();
-        set_task_archived(&db, id, true).unwrap();
-        let archived = task_sources(&db).unwrap().pop().unwrap();
-        assert!(archived.archived);
-        assert_eq!(archived.evidence, source.evidence);
-        let after: String = db.query_row(SNAPSHOT, [id], |row| row.get(0)).unwrap();
-        assert_eq!(after, before);
-
+        assert!(task_sources(&db).unwrap()[0].archived);
         set_task_archived(&db, id, false).unwrap();
         assert!(!task_sources(&db).unwrap()[0].archived);
+        assert!(delete_board_task(&mut db, id).is_err());
         set_task_archived(&db, id, true).unwrap();
-        db.execute("DELETE FROM notes WHERE id=?1", [id]).unwrap();
-        let count: i64 = db
-            .query_row("SELECT count(*) FROM chat_sync_archived_tasks", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
+
+        delete_board_task(&mut db, id).unwrap();
+        delete_board_task(&mut db, id).unwrap();
+        assert!(task_sources(&db).unwrap().is_empty());
+        assert!(snapshot(&db, id).is_err());
+        assert!(undo(&mut db).is_err());
+        let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM chat_sync_archived_tasks"), 0);
+        assert_eq!(count("SELECT count(*) FROM chat_sync_links WHERE note_id IS NULL"), 1);
+        assert_eq!(count("SELECT count(*) FROM chat_sync_history WHERE before_json IS NULL AND after_json='{}' AND evidence='' AND undone=1"), 2);
     }
 
     #[test]
@@ -2150,10 +2251,23 @@ mod tests {
         assert_eq!(apply(&mut db, &edit, vec![], &[]).unwrap(), 0);
         assert_eq!(task_sources(&db).unwrap().len(), 1);
 
-        set_task_archived(&db, id, true).unwrap();
-        assert!(task_sources(&db).unwrap()[0].archived);
         assert!(board_task_prompt(&db, id).is_err());
-        db.execute("DELETE FROM notes WHERE id=?1", [id]).unwrap();
+        set_task_archived(&db, id, true).unwrap();
+        delete_board_task(&mut db, id).unwrap();
+        assert!(task_sources(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_dispatched_card_prevents_the_same_turn_from_creating_a_replacement() {
+        let mut db = db();
+        let task = create_board_task(&mut db, "清理样式", "", None, None, None).unwrap();
+        record_board_dispatch(&mut db, task.note_id, "session", "first-turn").unwrap();
+        set_task_archived(&db, task.note_id, true).unwrap();
+        delete_board_task(&mut db, task.note_id).unwrap();
+        assert!(!finish_board_dispatch(&mut db, task.note_id, "session", "first-turn", TurnOutcome::Completed).unwrap());
+        let mut completed = job("first-turn", 1, "清理样式");
+        completed.code_change = Some(CodeChange { index: 2, files: vec!["style.css".into()] });
+        assert_eq!(apply(&mut db, &completed, vec![], &[]).unwrap(), 0);
         assert!(task_sources(&db).unwrap().is_empty());
     }
 
@@ -2410,7 +2524,9 @@ mod tests {
     fn deleted_linked_tasks_are_not_resurrected() {
         let mut db = db();
         create(&mut db);
-        db.execute("DELETE FROM notes", []).unwrap();
+        let id = task_sources(&db).unwrap()[0].note_id;
+        set_task_archived(&db, id, true).unwrap();
+        delete_board_task(&mut db, id).unwrap();
         assert_eq!(
             apply(
                 &mut db,
@@ -2504,6 +2620,97 @@ mod tests {
             "echo existing"
         );
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn drains_an_ordered_backlog_in_bounded_batches_and_keeps_failed_jobs() {
+        let root = std::env::temp_dir().join(format!("board-batch-{}-{}",
+            std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let queue = root.join("queue");
+        fs::create_dir_all(&queue).unwrap();
+        fs::write(root.join("enabled"), "1").unwrap();
+        let database = root.join("test.db");
+        {
+            let db = Connection::open(&database).unwrap();
+            for migration in crate::migrations() {
+                db.execute_batch(migration.sql).unwrap();
+            }
+        }
+        fs::write(queue.join("000.json"), "broken").unwrap();
+        for index in (1..=SYNC_BATCH_SIZE).rev() {
+            let next = Job { explicit_only: true, ..job(&index.to_string(), index as i64, "这个页面为什么有两列？") };
+            fs::write(queue.join(format!("{index:03}.json")), serde_json::to_vec(&next).unwrap()).unwrap();
+        }
+        let drain = || tauri::async_runtime::block_on(process_batch(&root, &database, &queue_files(&root, "json"))).unwrap();
+        assert!(drain());
+        assert!(queue.join("000.failed").exists());
+        assert!(queue.join(format!("{SYNC_BATCH_SIZE:03}.json")).exists());
+        while drain() {}
+        assert!(queue_files(&root, "json").is_empty());
+        assert!(root.join("last-error").exists());
+        let db = connect(&database).unwrap();
+        let ids: Vec<_> = task_sources(&db).unwrap().into_iter().map(|s| s.usage_turn_id.unwrap()).collect();
+        assert_eq!(ids, (1..=SYNC_BATCH_SIZE).rev().map(|i| i.to_string()).collect::<Vec<_>>());
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_retry_cannot_overwrite_a_newer_linked_task() {
+        let mut db = db();
+        let text = "明天给客户发报价";
+        apply(&mut db, &job("new", 8, text), vec![action("quote", Some("最新报价"), None, text)], &[]).unwrap();
+        let older = job("old", 3, text);
+        let linked = linked_tasks(&db, "session").unwrap();
+        assert!(apply(&mut db, &older, vec![action("quote", Some("旧报价"), None, text)], &linked).is_err());
+        assert!(!turn_processed(&db, &older).unwrap());
+        assert_eq!(cursor(&db, "session").unwrap(), 8);
+        assert_eq!(linked_tasks(&db, "session").unwrap(), linked);
+    }
+
+    #[test]
+    fn retries_an_older_failed_turn_once_without_replaying_context_or_rewinding_the_session() {
+        let root = std::env::temp_dir().join(format!("board-retry-{}-{}",
+            std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("enabled"), "1").unwrap();
+        let database = root.join("test.db");
+        {
+            let db = Connection::open(&database).unwrap();
+            for migration in crate::migrations() {
+                db.execute_batch(migration.sql).unwrap();
+            }
+        }
+        let file = root.join("turn.json");
+        let process = |job: &Job, offline: bool| {
+            fs::write(&file, serde_json::to_string(job).unwrap()).unwrap();
+            tauri::async_runtime::block_on(process_file_with(&root, &database, &file, |input| async move {
+                let input: Value = serde_json::from_str(&input).unwrap();
+                assert_eq!(input["cursor"], 2);
+                assert_eq!(input["messages"].as_array().unwrap().len(), 1);
+                if offline { return Err("offline".into()); }
+                Ok(r#"{"actions":[{"task_key":"quote","title":"给客户发报价","evidence":"明天给客户发报价","confidence":0.99}]}"#.into())
+            }, |_| async { None }))
+        };
+        let context = Job { explicit_only: true, ..job("context", 2, "最近有什么进展？") };
+        let mut failed = Job { explicit_only: true, cwd: Some("old".into()),
+            ..job("failed", 5, "记个待办：明天给客户发报价") };
+        failed.messages.insert(0, context.messages[0].clone());
+        let later = Job { explicit_only: true, cwd: Some("new".into()),
+            ..job("later", 17, "这个页面为什么有两列？") };
+        assert_eq!(process(&context, false).unwrap(), 1);
+        assert_eq!(process(&failed, true).unwrap_err(), "offline");
+        assert_eq!(process(&later, false).unwrap(), 1);
+        let retry = process(&failed, false).unwrap();
+        assert_eq!(process(&failed, true).unwrap(), 0);
+        let db = connect(&database).unwrap();
+        let saved = turn_processed(&db, &failed).unwrap();
+        let count = task_sources(&db).unwrap().len();
+        let position = cursor(&db, "session").unwrap();
+        let cwd: String = db.query_row("SELECT cwd FROM chat_sync_session_dirs", [], |row| row.get(0)).unwrap();
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!((retry, saved, count, position, cwd.as_str()), (1, true, 3, 17, "new"));
     }
 
     #[test]

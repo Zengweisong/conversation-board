@@ -335,7 +335,15 @@ impl Server {
     }
 
     fn start_with_experimental_api(experimental_api: bool) -> Result<Self, String> {
-        let mut child = spawn_server()?;
+        Self::start_in(None, experimental_api)
+    }
+
+    pub(crate) fn start_quota_profile(home: &Path) -> Result<Self, String> {
+        Self::start_in(Some(home), false)
+    }
+
+    fn start_in(home: Option<&Path>, experimental_api: bool) -> Result<Self, String> {
+        let mut child = spawn_server(home)?;
         let input = child.stdin.take().expect("piped Codex stdin");
         let output = child.stdout.take().expect("piped Codex stdout");
         let (sender, messages) = mpsc::sync_channel(64);
@@ -437,7 +445,7 @@ impl Server {
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(&json!({ "id": id, "method": method, "params": params }))?;
@@ -462,7 +470,7 @@ impl Server {
         writeln!(input, "{message}").map_err(|_| "无法向 Codex 发送请求".into())
     }
 
-    fn read(&mut self, timeout: Duration) -> Result<Value, String> {
+    pub(crate) fn read(&mut self, timeout: Duration) -> Result<Value, String> {
         let message = self
             .messages
             .recv_timeout(timeout)
@@ -523,10 +531,10 @@ impl Drop for Server {
     }
 }
 
-fn spawn_server() -> Result<Child, String> {
+fn spawn_server(home: Option<&Path>) -> Result<Child, String> {
     #[cfg(windows)]
     if let Some(path) = registered_desktop_cli() {
-        if let Ok(child) = spawn(&mut Command::new(path)) {
+        if let Ok(child) = spawn(&mut Command::new(path), home) {
             return Ok(child);
         }
     }
@@ -534,7 +542,7 @@ fn spawn_server() -> Result<Child, String> {
     let mut command = Command::new("codex.exe");
     #[cfg(not(windows))]
     let mut command = Command::new("codex");
-    match spawn(&mut command) {
+    match spawn(&mut command, home) {
         Ok(child) => return Ok(child),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return Err("无法启动本机 Codex".into()),
@@ -544,7 +552,7 @@ fn spawn_server() -> Result<Child, String> {
         let script =
             std::path::PathBuf::from(npm).join("npm/node_modules/@openai/codex/bin/codex.js");
         if script.is_file() {
-            return spawn(Command::new("node.exe").arg(script))
+            return spawn(Command::new("node.exe").arg(script), home)
                 .map_err(|_| "无法启动本机 Codex CLI".into());
         }
     }
@@ -607,12 +615,20 @@ fn registered_desktop_cli() -> Option<std::path::PathBuf> {
     })
 }
 
-fn spawn(command: &mut Command) -> std::io::Result<Child> {
+fn spawn(command: &mut Command, home: Option<&Path>) -> std::io::Result<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         command.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Some(home) = home {
+        command.current_dir(home)
+            .env("CODEX_HOME", home)
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_CHATGPT_ACCESS_TOKEN")
+            .args(["-c", "cli_auth_credentials_store=\"keyring\""]);
     }
     command
         .args(["app-server", "--listen", "stdio://"])

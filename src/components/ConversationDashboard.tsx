@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { Archive, ArchiveRestore, ArrowLeft, CalendarDays, CodeXml, FolderClosed, Gauge, MessageSquare, Pencil, Plus, RefreshCw, Search } from "lucide-react";
+import { useRunningDispatches, type SyncStatus } from "../hooks/useBoardRefresh";
+import { Archive, ArchiveRestore, ArrowLeft, CalendarDays, ChartNoAxesColumn, ChevronRight, CircleCheck, CircleDashed, CodeXml, Coins, FolderClosed, ListChecks, MessageSquare, Pencil, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
 import type { Note, NoteContentUpdate } from "../types/note";
 import type { Category } from "../types/category";
 import { codeChangeEvidencePrefix, conversationProjectIds, conversationTasks, dateInRange, datePeriodOptions, dateRangeForPeriod, isOverdue,
-  emptyDateRange, type ChatTask, type ChatTaskSource, type CodexProject, type DatePeriod, type ProjectCatalog, type ProjectSettings } from "../services/chatInsightsService";
+  emptyDateRange, quotaWindowLabel, type ChatTask, type ChatTaskSource, type CodexProject, type DatePeriod, type ProjectCatalog, type ProjectSettings } from "../services/chatInsightsService";
 import { localDateKey, schedulePartsFromIso } from "../services/noteDateService";
 import { ConversationProjects } from "./ConversationProjects";
+import { ChatGptQuota, noQuotaAccounts, type QuotaAccount } from "./ChatGptQuota";
 import { ProjectUsageDashboard } from "./ProjectUsageDashboard";
 import { CodexThreadPicker, ConversationTaskDispatch, conversationDispatchMessage, sendConversationTask } from "./ConversationTaskDispatch";
 import { NoteCard } from "./NoteCard";
@@ -18,24 +20,30 @@ import "./ConversationDashboard.css";
 interface Props {
   notes: Note[];
   categories: Category[];
+  loadingNotes?: boolean;
+  sync?: SyncStatus | null;
+  syncError?: string;
   sidebarCollapsed?: boolean;
   showCodexQuota?: boolean;
+  showChatGptQuota?: boolean;
+  quotaAccounts?: QuotaAccount[];
+  showArchived?: boolean;
+  onExitArchive?: () => void;
   appAlert?: ReactNode;
   onNotesChanged: () => Promise<void>;
   onEdit: (id: number, input: NoteContentUpdate) => Promise<boolean>;
   saveDraftBeforeClose?: MutableRefObject<(() => Promise<boolean>) | null>;
 }
-interface SyncStatus { enabled: boolean; pending: number; failed: number; lastError?: string | null; }
 const emptyCatalog: ProjectCatalog = { projects: [], sessionProjects: {} };
 const usageNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
 const compactUsageNumber = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
-const quotaWindowLabel = (minutes: number) => minutes % 1440 === 0 ? `${minutes / 1440} 天`
-  : minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
 const dateLabel = (value: string | null) => {
   if (!value || Number.isNaN(new Date(value).getTime())) return "时间未知";
   return new Date(value).toLocaleString("zh-CN", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 };
 const timelineDateLabel = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "short" });
+const shortDate = new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric" });
+const projectPalette = ["#38977a", "#6785d3", "#d99141", "#9277c9", "#d47085", "#4098aa"];
 function timelineTimestamp({ note, sources }: ChatTask) {
   return [note.completedAt, sources[0].syncedAt, note.createdAt]
     .find((value) => value && Number.isFinite(Date.parse(value))) ?? null;
@@ -45,7 +53,7 @@ function groupTimeline(items: ChatTask[]) {
   const today = localDateKey(now);
   now.setDate(now.getDate() - 1);
   const yesterday = localDateKey(now);
-  const groups = new Map<string, { label: string; isToday: boolean; items: ChatTask[] }>();
+  const groups = new Map<string, { label: string; isToday: boolean; dateText?: string; items: ChatTask[] }>();
   const dated = items.map((item) => {
     const timestamp = timelineTimestamp(item);
     return { item, date: timestamp ? new Date(timestamp) : null };
@@ -58,6 +66,7 @@ function groupTimeline(items: ChatTask[]) {
       label: day === today ? "今天" : day === yesterday ? "昨天" : !date ? "日期未知"
         : day.startsWith(today.slice(0, 4)) ? timelineDateLabel.format(date) : day,
       isToday: day === today,
+      dateText: date && (day === today || day === yesterday) ? shortDate.format(date) : undefined,
       items: [item]
     });
   }
@@ -95,9 +104,11 @@ function CodexTaskActivity({ noteId }: { noteId: number }) {
 }
 
 export function ConversationDashboard({ notes, categories, sidebarCollapsed = false, showCodexQuota = true,
-  appAlert, onNotesChanged, onEdit, saveDraftBeforeClose }: Props) {
+  showChatGptQuota = true, quotaAccounts = noQuotaAccounts, showArchived = false, onExitArchive, appAlert,
+  loadingNotes = false, sync, syncError, onNotesChanged, onEdit, saveDraftBeforeClose }: Props) {
   const [sources, setSources] = useState<ChatTaskSource[] | null>(null);
-  const [sync, setSync] = useState<SyncStatus | null>(null);
+  const hasRunningDispatch = useMemo(() => sources?.some((source) => source.dispatchState === "running") ?? false, [sources]);
+  useRunningDispatches(hasRunningDispatch, onNotesChanged);
   const [catalog, setCatalog] = useState<ProjectCatalog | null>(null);
   const [projectError, setProjectError] = useState("");
   const catalogRevision = useRef(0);
@@ -106,9 +117,23 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
   const [refresh, setRefresh] = useState(0);
   const [reading, setReading] = useState(false);
   const [search, setSearch] = useState("");
+  const searchField = useRef<HTMLInputElement>(null);
+  const searchId = useId();
+  useEffect(() => {
+    const focusSearch = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.shiftKey || event.isComposing || event.defaultPrevented
+        || event.key.toLowerCase() !== "k" || !searchField.current || document.querySelector("dialog[open]")) return;
+      if (event.target instanceof HTMLElement && event.target !== searchField.current
+        && event.target.closest("input, textarea, [contenteditable=true], [role=textbox]")) return;
+      event.preventDefault();
+      searchField.current.focus();
+      searchField.current.select();
+    };
+    window.addEventListener("keydown", focusSearch);
+    return () => window.removeEventListener("keydown", focusSearch);
+  }, []);
   const [project, setProject] = useState("all");
   const [trackedOnly, setTrackedOnly] = useState(false);
-  const [showArchived, setShowArchived] = useState(false);
   const [showUsage, setShowUsage] = useState(false);
   const usageButton = useRef<HTMLButtonElement>(null);
   const [draft, setDraft] = useState<{ content: string; projectId: string } | null>(null);
@@ -120,17 +145,35 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
   const [addFeedback, setAddFeedback] = useState<{ message: string; error: boolean } | null>(null);
   const [period, setPeriod] = useState<DatePeriod>("all");
   const [customDates, setCustomDates] = useState(emptyDateRange);
+  const [collapsedDays, setCollapsedDays] = useState(() => new Set<string>());
+  const timelineId = useId();
   const [editingId, setEditingId] = useState<number | null>(null);
   const dashboardRef = useRef<HTMLElement>(null);
-  const archiveToggle = useRef<HTMLButtonElement>(null);
+  const archiveBack = useRef<HTMLButtonElement>(null);
+  const recordsRef = useRef<HTMLElement>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const cancelDeleteButton = useRef<HTMLButtonElement>(null);
+  const deleteInFlight = useRef(false);
   const addTrigger = useRef<HTMLButtonElement>(null);
   const addForm = useRef<HTMLFormElement>(null);
   const draftThreadTrigger = useRef<HTMLButtonElement>(null);
   const returnToAddTrigger = useRef(false);
   const editTrigger = useRef<HTMLButtonElement | null>(null);
   const editing = notes.find(({ id }) => id === editingId);
+  const archiveInFlight = useRef(false);
   const [archiving, setArchiving] = useState(false);
   const [archiveError, setArchiveError] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<{ id: number; title: string; trigger: HTMLButtonElement } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  useLayoutEffect(() => {
+    if (showArchived) archiveBack.current?.focus({ preventScroll: true });
+  }, [showArchived]);
+  useLayoutEffect(() => {
+    if (!deleteTarget || deleteDialog.current?.open) return;
+    deleteDialog.current?.showModal();
+    cancelDeleteButton.current?.focus();
+  }, [deleteTarget]);
   useEffect(() => {
     if (editing) return;
     editTrigger.current?.focus({ preventScroll: true });
@@ -146,17 +189,15 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
     setEditingId(noteId);
   };
   useEffect(() => {
+    if (loadingNotes) return;
     let active = true;
-    let pending = false;
     const read = async () => {
-      if (pending) return;
-      pending = true;
       const readingRevision = catalogRevision.current;
       const readingSourceRevision = sourceRevision.current;
       setReading(true);
       try {
-        const [tasks, status, projects] = await Promise.allSettled([
-          invoke<ChatTaskSource[]>("get_chat_sync_tasks"), invoke<SyncStatus>("get_chat_sync_status"),
+        const [tasks, projects] = await Promise.allSettled([
+          invoke<ChatTaskSource[]>("get_chat_sync_tasks"),
           invoke<ProjectCatalog>("get_chat_sync_projects")
         ]);
         if (!active) return;
@@ -165,17 +206,18 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
           else setProjectError(String(projects.reason));
         }
         if (tasks.status === "fulfilled" && readingSourceRevision === sourceRevision.current) setSources(tasks.value);
-        if (status.status === "fulfilled") setSync(status.value);
-        setError(tasks.status === "rejected" ? String(tasks.reason) : status.status === "rejected" ? String(status.reason) : "");
+        setError(tasks.status === "rejected" ? String(tasks.reason) : "");
       }
-      finally { pending = false; if (active) setReading(false); }
+      finally { if (active) setReading(false); }
     };
     void read();
-    const timer = window.setInterval(() => void read(), 4000);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [refresh, notes]);
+    return () => { active = false; };
+  }, [refresh, notes, loadingNotes]);
 
   const tasks = useMemo(() => conversationTasks(notes, sources ?? []), [notes, sources]);
+  // Use the full catalog so tracking, filtering and switching views keep the same colors.
+  const projectColors = useMemo(() => new Map((catalog?.projects ?? []).map(({ id }) => id).sort()
+    .map((id, index) => [id, projectPalette[index] ?? `hsl(${index * 137.508 % 360} 44% 55%)`])), [catalog]);
   const projectIds = useMemo(() => conversationProjectIds(tasks, categories, catalog ?? emptyCatalog), [tasks, categories, catalog]);
   const registered = [...(catalog?.projects ?? [])].sort((a, b) => Number(b.settings.tracked) - Number(a.settings.tracked));
   const registeredById = new Map(registered.map((item) => [item.id, item]));
@@ -214,29 +256,27 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
   const dateRange = dateRangeForPeriod(period, customDates);
   const invalidDates = Boolean(dateRange.start && dateRange.end && dateRange.start > dateRange.end);
   const periodTasks = tasks.filter((task) => {
+    if (Boolean(task.sources[0].archived) !== showArchived) return false;
     const timestamp = timelineTimestamp(task);
     return dateInRange(timestamp ? localDateKey(new Date(timestamp)) : null, dateRange);
   });
-  const archivedCount = tasks.filter(({ sources }) => sources[0].archived).length;
-  const boardTasks = periodTasks.filter(({ sources }) => sources[0].archived === showArchived);
   const counts = new Map<string, number>();
-  for (const { note } of boardTasks) {
+  for (const { note } of periodTasks) {
     const id = projectIds.get(note.id)!;
     counts.set(id, (counts.get(id) ?? 0) + 1);
   }
   const searchTerm = search.trim().toLocaleLowerCase();
-  const scopedTasks = periodTasks.filter(({ note }) => {
+  const filtered = periodTasks.filter(({ note }) => {
     const id = projectIds.get(note.id)!;
     const registeredProject = registeredById.get(id);
-    return !registeredProject?.hidden && (!trackedOnly || registeredProject?.settings.tracked)
+    return (showArchived || !registeredProject?.hidden) && (!trackedOnly || registeredProject?.settings.tracked)
       && (activeProject === "all" || id === activeProject)
       && `${note.title} ${note.details ?? ""}`.toLocaleLowerCase().includes(searchTerm);
   });
-  const filtered = scopedTasks.filter(({ sources }) => sources[0].archived === showArchived);
   const timeline = groupTimeline(filtered);
   const overdue = filtered.filter(({ note }) => isOverdue(note)).length;
   const hasFilters = activeProject !== "all" || trackedOnly || period !== "all" || Boolean(searchTerm);
-  const noMatchingTasks = filtered.length === 0 && hasFilters && (!showArchived || archivedCount > 0);
+  const noMatchingTasks = filtered.length === 0 && hasFilters;
   const emptyProject = activeProject !== "all" && !tasks.some(({ note }) => projectIds.get(note.id) === activeProject);
   const editorSources = tasks.find(({ note }) => note.id === editingId)?.sources.filter(({ evidence }) => evidence) ?? [];
   const closeDraft = useCallback((restoreFocus = true) => {
@@ -275,7 +315,7 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
       setAddFeedback(feedback);
       closeDraft(!outsideClick);
       if (!outsideClick) {
-        setShowArchived(false); setSearch(""); setPeriod("all");
+        setSearch(""); setPeriod("all");
         setProject(projectId ?? "all"); setTrackedOnly(false);
       }
       return true;
@@ -316,8 +356,9 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
     document.addEventListener("click", handleOutsideClick, true);
     return () => document.removeEventListener("click", handleOutsideClick, true);
   }, [choosingDraftThread, closeDraft, draft, saveDraft, showArchived]);
-  const setArchived = async (noteId: number, archived: boolean, trigger: HTMLButtonElement) => {
-    if (archiving) return;
+  const changeArchive = async (noteId: number, archived: boolean, trigger: HTMLButtonElement) => {
+    if (archiveInFlight.current) return;
+    archiveInFlight.current = true;
     const returnFocus = document.activeElement === trigger;
     setArchiving(true);
     setArchiveError("");
@@ -326,10 +367,35 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
       sourceRevision.current++;
       setSources((current) => current?.map((source) => source.noteId === noteId ? { ...source, archived } : source) ?? null);
       if (returnFocus && (document.activeElement === trigger || document.activeElement === document.body)) {
-        archiveToggle.current?.focus({ preventScroll: true });
+        recordsRef.current?.focus({ preventScroll: true });
       }
     } catch (error) { setArchiveError(String(error)); }
-    finally { setArchiving(false); }
+    finally { archiveInFlight.current = false; setArchiving(false); }
+  };
+  const requestDelete = (note: Note, trigger: HTMLButtonElement) => {
+    setDeleteTarget({ id: note.id, title: note.title, trigger });
+    setDeleteError("");
+  };
+  const closeDelete = (removed = false) => {
+    deleteDialog.current?.close();
+    setDeleteTarget(null);
+    const trigger = deleteTarget?.trigger;
+    (removed || !trigger?.isConnected ? recordsRef.current : trigger)?.focus({ preventScroll: true });
+  };
+  const confirmDelete = async () => {
+    if (!deleteTarget || deleteInFlight.current) return;
+    const { id } = deleteTarget;
+    deleteInFlight.current = true;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      await invoke("delete_chat_board_task", { noteId: id });
+      sourceRevision.current++;
+      setSources((current) => current?.filter((source) => source.noteId !== id) ?? null);
+      closeDelete(true);
+      void onNotesChanged().catch((error) => setError(String(error)));
+    } catch (error) { setDeleteError(String(error)); }
+    finally { deleteInFlight.current = false; setDeleting(false); }
   };
   const updateProject = (projectId: string, patch: Partial<Pick<CodexProject, "settings" | "hidden">>) => {
     catalogRevision.current++;
@@ -366,9 +432,12 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
     const timestamp = timelineTimestamp({ note, sources: evidence });
     const { date, time } = schedulePartsFromIso(timestamp);
     const canSend = !showArchived && !note.completed && note.status === "todo";
+    const archiveAction = showArchived ? "恢复事项" : "归档事项";
     const latestEvidence = evidence.find((source) => source.evidence);
     const excerpt = latestEvidence?.evidence;
     const isCodeChange = excerpt?.startsWith(codeChangeEvidencePrefix);
+    const KindIcon = isCodeChange ? CodeXml : latestEvidence?.conversation ? MessageSquare
+      : note.completed ? CircleCheck : note.status === "doing" ? CircleDashed : ListChecks;
     const conversationText = latestEvidence?.conversation ? excerpt?.replace(/\s+/g, " ").trim() : undefined;
     const titlePreviewsPrompt = conversationText === note.title
       || (note.title.endsWith("…") && conversationText?.startsWith(note.title.slice(0, -1)));
@@ -387,11 +456,14 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
         const trigger = currentTarget.querySelector<HTMLButtonElement>(".ci-task-open");
         if (trigger) openEditor(note.id, trigger);
       }}>
-      {(projectLabel || latestEvidence?.conversation || isCodeChange) && <div className="ci-task-meta">
-        {projectLabel && <span className="ci-task-project" title={projectLabel}>{projectLabel}</span>}
-        {latestEvidence?.conversation && <span className="ci-task-kind"><MessageSquare size={12} aria-hidden="true" />对话记录</span>}
-        {isCodeChange && <span className="ci-task-kind"><CodeXml size={12} aria-hidden="true" />代码改动</span>}
-      </div>}
+      <div className="ci-task-meta">
+        {projectLabel && <span className="ci-task-project" title={projectLabel}>
+          <i aria-hidden="true" style={{ backgroundColor: projectColors.get(projectId) }} />{projectLabel}</span>}
+        <span className="ci-task-kind" data-kind={isCodeChange ? "code" : latestEvidence?.conversation ? "chat" : note.completed ? "done" : "task"}>
+          <span className="ci-kind-icon"><KindIcon size={12} aria-hidden="true" /></span>
+          {isCodeChange ? "代码改动" : latestEvidence?.conversation ? "对话记录" : note.completed ? "已完成" : note.status === "doing" ? "进行中" : "待处理"}
+        </span>
+      </div>
       <button type="button" className="ci-task-open" aria-label={`编辑：${note.title}`} aria-haspopup="dialog"
         onClick={(event) => openEditor(note.id, event.currentTarget)}>
         <strong>{note.title}</strong>{summary && <span className="ci-task-evidence">{summary}</span>}
@@ -399,7 +471,7 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
       {usage && (usage.totalTokens != null || (showCodexQuota && usage.quotaChanges.length > 0)) && <div className="ci-task-usage">
         {usage.totalTokens != null && <div className="ci-task-token-usage"
           title={`本轮 Codex 用量 ${usageNumber.format(usage.totalTokens)} Token`}>
-          <span>Codex 用量</span>
+          <Coins size={13} aria-hidden="true" /><span className="sr-only">Codex 用量</span>
           <strong>{compactUsageNumber.format(usage.totalTokens)} Token</strong>
         </div>}
         {showCodexQuota && usage.quotaChanges.length > 0 && <div className="ci-task-quota">
@@ -410,7 +482,7 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
               aria-label={`${windowLabel}剩余额度降幅`} aria-valuemin={0} aria-valuemax={100}
               aria-valuenow={percentagePoints} aria-valuetext={`减少 ${points} 个百分点`}
               title={`${windowLabel}剩余额度减少 ${points} 个百分点。来自账户快照，可能包含同期其他对话。`}>
-              <span className="ci-task-quota-label" aria-hidden="true"><span>{windowLabel}额度</span><strong>−{points} 点</strong></span>
+              <span className="ci-task-quota-label" aria-hidden="true"><span>{windowLabel}</span><strong>−{points} 点</strong></span>
               <span className="ci-task-quota-track" aria-hidden="true">
                 <span style={{ width: `${percentagePoints}%` }} />
               </span>
@@ -418,25 +490,29 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
           })}
         </div>}
       </div>}
-      <ConversationTaskDispatch noteId={note.id} title={note.title} disabled={archiving} canSend={canSend}
+      <ConversationTaskDispatch noteId={note.id} title={note.title} disabled={deleting || archiving} canSend={canSend}
         projectId={taskProject} projectLabel={taskProject && registeredById.has(taskProject) ? projectOption(taskProject) : undefined}
         preferredThreadId={preferredThreadId} onSent={onNotesChanged} dispatchState={dispatch?.dispatchState}
         completion={timestamp && date && time && <time className="ci-task-completed-at" dateTime={timestamp}
           title={`${note.completedAt ? "完成于" : "记录于"} ${date} ${time}`}>{time}</time>}
         cardActions={<>
-          <button type="button" title={showArchived ? "恢复事项" : "归档事项"} disabled={archiving}
-            aria-label={`${showArchived ? "恢复事项" : "归档事项"} ${note.title}`}
-            onClick={(event) => void setArchived(note.id, !showArchived, event.currentTarget)}>
+          <button type="button" title={archiveAction} aria-label={`${archiveAction} ${note.title}`} disabled={archiving}
+            onClick={(event) => void changeArchive(note.id, !showArchived, event.currentTarget)}>
             {showArchived ? <ArchiveRestore size={14} aria-hidden="true" /> : <Archive size={14} aria-hidden="true" />}
           </button>
+          {showArchived && <button type="button" className="ci-task-delete" title="删除事项"
+            aria-label={`删除事项 ${note.title}`} aria-haspopup="dialog" disabled={archiving}
+            onClick={(event) => requestDelete(note, event.currentTarget)}>
+            <Trash2 size={14} aria-hidden="true" />
+          </button>}
           <button type="button" className="ci-task-edit" title="编辑事项" aria-label={`编辑事项 ${note.title}`} aria-haspopup="dialog"
             onClick={(event) => openEditor(note.id, event.currentTarget)}><Pencil size={14} aria-hidden="true" /></button>
         </>} />
     </article>;
   }
 
-  if (showUsage && catalog) return <section className="ci-dashboard ci-analysis-view">
-    <ProjectUsageDashboard
+  if (!showArchived && showUsage && catalog) return <section className="ci-dashboard ci-analysis-view">
+    <ProjectUsageDashboard colors={projectColors}
       projects={registered.filter(({ hidden, settings }) => !hidden && (!trackedOnly || settings.tracked))}
       tasks={tasks} projectIds={projectIds} initialProject={activeProject}
       onBack={() => { setShowUsage(false); requestAnimationFrame(() => usageButton.current?.focus()); }}
@@ -444,48 +520,59 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
   </section>;
 
   return <section ref={dashboardRef} className="ci-dashboard" aria-label="对话分析看板">
-    <div className={`ci-workspace ${!sidebarCollapsed && (catalog || projectError) ? "has-projects" : ""}`}>
+    <div className={`ci-workspace ${!sidebarCollapsed && (catalog || projectError || (showChatGptQuota && !showArchived)) ? "has-projects" : ""}`}>
       <aside id="ci-project-sidebar" className="ci-project-rail" aria-label="项目侧边栏"
         aria-hidden={sidebarCollapsed || undefined} {...(sidebarCollapsed ? { inert: "" } : {})}>
         <div className="ci-project-rail-scroll">
           <div className="ci-project-rail-content">
             {projectError && <p className="ci-error" role="alert">{projectError}
               <button type="button" onClick={() => setRefresh((value) => value + 1)}>重新读取项目</button></p>}
-            {catalog && <ConversationProjects projects={registered} counts={counts} descriptions={projectDescriptions}
+            {catalog && <ConversationProjects projects={registered} colors={projectColors} counts={counts} descriptions={projectDescriptions}
+              dashboardLink={!showArchived && <button ref={usageButton} className="ci-usage-entry" type="button"
+                onClick={() => setShowUsage(true)}><ChartNoAxesColumn size={17} aria-hidden="true" />仪表盘</button>}
               selected={activeProject} trackedOnly={trackedOnly}
               onSelect={setProject} onTrackedOnly={(enabled) => { setTrackedOnly(enabled); setProject("all"); }}
               onCreate={createProject} onSave={saveProject} onSetHidden={setProjectHidden} />}
-            {catalog && <button ref={usageButton} className="ci-usage-entry" type="button"
-              onClick={() => setShowUsage(true)}><Gauge size={16} aria-hidden="true" /><span>仪表盘</span><span aria-hidden="true">↗</span></button>}
           </div>
+          {showChatGptQuota && !showArchived && !sidebarCollapsed && <ChatGptQuota accounts={quotaAccounts} />}
         </div>
       </aside>
       <section className="ci-actions" aria-label="行动看板">
         {appAlert}
         <header className="ci-header">
-          {showArchived && <h1>归档记录</h1>}
-          <div className="ci-connection">
-            <span className={`ci-signal ${sync?.enabled ? "connected" : ""}`} />
-            <span>{sync ? sync.enabled ? "自动同步已开启" : "同步未连接" : "正在读取同步状态"}</span>
-            {sync?.pending ? <span>{sync.pending} 轮待分析</span> : null}
-            {sync?.failed ? <span className="ci-warning">{sync.failed} 轮分析失败</span> : null}
-            {overdue > 0 && !showArchived && <span className="ci-warning">{overdue} 项已过期</span>}
-          </div>
-          {sources && !showArchived && <div className="ci-record-actions">
+          {showArchived ? <>
+            <button ref={archiveBack} type="button" className="ci-archive-back" onClick={() => {
+              setShowUsage(false);
+              setArchiveError("");
+              onExitArchive?.();
+            }}><ArrowLeft size={14} aria-hidden="true" />返回看板</button>
+            <h1>已归档的事项</h1>
+          </> : <div className="ci-heading">
+            <div className="ci-heading-title" role="heading" aria-level={1} title={activeProjectPath}>
+              {activeProject === "all" ? "时间线" : projectName(activeProject)}
+            </div>
+            <div className="ci-connection">
+              <span className={`ci-signal ${sync?.enabled ? "connected" : ""}`} />
+              <span>{sync ? sync.enabled ? "自动同步已开启" : "同步未连接" : "正在读取同步状态"}</span>
+              {sync?.pending ? <span>{sync.pending} 轮待分析</span> : null}
+              {sync?.failed ? <span className="ci-warning">{sync.failed} 轮分析失败</span> : null}
+              {overdue > 0 && <span className="ci-warning">{overdue} 项已过期</span>}
+            </div>
+          </div>}
+          <button className="ci-refresh" type="button" aria-label="刷新对话看板" title="刷新看板" disabled={reading}
+            onClick={() => void onNotesChanged()}><RefreshCw size={16} aria-hidden="true" /></button>
+          {!showArchived && sources && <div className="ci-record-actions">
             <button ref={addTrigger} className="ci-add-task" type="button" aria-label="添加待处理事项"
               aria-expanded={Boolean(draft)} disabled={Boolean(draft)} onClick={() => {
                 setAddError("");
                 setDraft({ content: "", projectId: registeredById.has(activeProject) ? activeProject : "" });
               }}><Plus size={16} aria-hidden="true" />添加事项</button>
           </div>}
-          <button className="ci-refresh" type="button" aria-label="刷新对话看板" title="刷新看板" disabled={reading}
-            onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={15} aria-hidden="true" /></button>
         </header>
-        {error && <p className="ci-error" role="alert">读取失败：{error}<button type="button" onClick={() => setRefresh((value) => value + 1)}>重试</button></p>}
+        {(error || syncError) && <p className="ci-error" role="alert">读取失败：{error || syncError}<button type="button" onClick={() => void onNotesChanged()}>重试</button></p>}
         {archiveError && <p className="ci-error" role="alert">{archiveError}</p>}
         {addFeedback && <p className={addFeedback.error ? "ci-error" : "ci-filter-empty"}
           role={addFeedback.error ? "alert" : "status"}>{addFeedback.message}</p>}
-        {showArchived && draft && addError && <p className="ci-error" role="alert">{addError}</p>}
         {sources === null ? <div className="ci-empty" role="status"><MessageSquare size={30} /><h2>{error ? "暂时无法读取看板" : "正在整理对话事项…"}</h2><p>从本机同步记录读取来源与进度。</p></div> : <>
           <div className="ci-board-controls">
             <div className="ci-toolbar">
@@ -499,11 +586,14 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
                   options={[{ value: "all", label: trackedOnly ? "追踪的项目" : "所有项目" },
                     ...options.map((id) => ({ value: id, label: projectOption(id) }))]} />
               </div>
-              <label className="ci-search"><Search size={15} aria-hidden="true" /><input aria-label="搜索对话事项" placeholder="搜索事项" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
-              <button className="ci-archive-toggle" type="button" ref={archiveToggle} onClick={() => {
-                setShowArchived(!showArchived); setArchiveError("");
-              }}>{showArchived ? <ArrowLeft size={14} aria-hidden="true" /> : <Archive size={14} aria-hidden="true" />}
-                {showArchived ? "返回看板" : `已归档 ${archivedCount}`}</button>
+              <div className="ci-search">
+                <label htmlFor={searchId}><Search size={15} aria-hidden="true" /></label>
+                <input ref={searchField} id={searchId} aria-label="搜索对话事项" aria-keyshortcuts="Control+K" placeholder="搜索事项" value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === "Escape" && !event.nativeEvent.isComposing) setSearch(""); }} />
+                {search ? <button type="button" aria-label="清空搜索" onClick={() => { setSearch(""); searchField.current?.focus(); }}><X size={14} /></button>
+                  : <label htmlFor={searchId}><kbd aria-hidden="true">Ctrl K</kbd></label>}
+              </div>
             </div>
             {period === "custom" && <div className="ci-date-range" role="group" aria-label="自定义记录日期">
               <div className="ci-date-field"><span aria-hidden="true">开始日期</span>
@@ -557,26 +647,61 @@ export function ConversationDashboard({ notes, categories, sidebarCollapsed = fa
               </div>
             </form>}
           </div>}
-          {draft && choosingDraftThread && createPortal(
+          {!showArchived && draft && choosingDraftThread && createPortal(
             <CodexThreadPicker key={draft.projectId} projectId={draft.projectId || null}
               projectLabel={draft.projectId ? projectOption(draft.projectId) : undefined}
               preferredId="" sending={adding !== null} sendError={addError} onSend={(threadId) => void addTask({ threadId })}
               onClose={() => { setChoosingDraftThread(false); setAddError(""); draftThreadTrigger.current?.focus({ preventScroll: true }); }} />,
             dashboardRef.current?.closest(".app-shell") ?? document.body,
           )}
-          <section className="ci-records" aria-label={showArchived ? "归档记录" : "时间线记录"}
-            tabIndex={filtered.length ? 0 : undefined}>
-            {[...timeline].map(([day, { label, isToday, items }]) => <section className="ci-timeline-day" key={day}>
-              <h2>{day ? <time dateTime={day} aria-current={isToday ? "date" : undefined}>{label}</time> : <span>{label}</span>}</h2>
-              <div className="ci-timeline-list">{items.map((task) => renderTask(task))}</div>
-            </section>)}
+          <section ref={recordsRef} className="ci-records" aria-label={showArchived ? "归档记录" : "时间线记录"} tabIndex={filtered.length ? 0 : -1}>
+            {[...timeline].map(([day, { label, isToday, dateText, items }]) => {
+              const expanded = !collapsedDays.has(day);
+              const listId = `${timelineId}-${day || "undated"}`;
+              return <section className="ci-timeline-day" key={day}>
+                <h2>
+                  <button type="button" className="ci-timeline-toggle" aria-expanded={expanded} aria-controls={listId}
+                    onClick={() => setCollapsedDays((current) => {
+                      const next = new Set(current);
+                      if (next.has(day)) next.delete(day);
+                      else next.add(day);
+                      return next;
+                    })}>
+                    <span className="ci-timeline-label">
+                      <ChevronRight className="ci-timeline-chevron" size={13} aria-hidden="true" />
+                      {day ? <time dateTime={day} aria-current={isToday ? "date" : undefined}>{label}</time> : label}
+                      {dateText && <span className="ci-day-date">{dateText}</span>}
+                    </span>
+                    <span className="ci-day-count">{items.length} 条</span>
+                  </button>
+                </h2>
+                <div className="ci-timeline-list" id={listId} {...(expanded ? {} : { inert: "" })}>
+                  <div className="ci-timeline-items">{items.map((task) => renderTask(task))}</div>
+                </div>
+              </section>;
+            })}
             {filtered.length === 0 && !noMatchingTasks && <div className="ci-empty">
+              <span className="ci-empty-icon">{showArchived ? <Archive size={24} /> : <MessageSquare size={24} />}</span>
               <h2>{showArchived ? "暂无归档事项" : "暂无记录"}</h2>
+              {!showArchived && <p>{sync?.enabled ? "在 Codex 中完成一轮对话，或点击「添加事项」开始记录。" : "添加第一条事项，或在设置中开启对话同步。"}</p>}
             </div>}
           </section>
         </>}
       </section>
     </div>
+    <dialog ref={deleteDialog} className="confirm-dialog ci-close-dialog ci-delete-dialog"
+      aria-labelledby="ci-delete-title" aria-describedby="ci-delete-message"
+      onCancel={(event) => { event.preventDefault(); if (!deleteInFlight.current) closeDelete(); }}>
+      <h3 id="ci-delete-title">删除事项？</h3>
+      <p id="ci-delete-message">「{deleteTarget?.title}」将从对话看板永久删除，删除后无法恢复。</p>
+      {deleteError && <p className="ci-error" role="alert">{deleteError}</p>}
+      <div className="dialog-actions">
+        <button ref={cancelDeleteButton} type="button" disabled={deleting} onClick={() => closeDelete()}>取消</button>
+        <button type="button" className="danger" disabled={deleting} onClick={() => void confirmDelete()}>
+          {deleting ? "删除中…" : "永久删除"}
+        </button>
+      </div>
+    </dialog>
     {editing && createPortal(
       <div className="dialog-backdrop board-detail-backdrop">
         <div className="board-detail-dialog ci-editor-dialog" role="dialog" aria-modal="true" aria-label="编辑事项"

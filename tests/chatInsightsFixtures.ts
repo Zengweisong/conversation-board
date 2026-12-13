@@ -12,9 +12,9 @@ export function insightNote(id: number, patch: Partial<Note> = {}): Note {
   };
 }
 export const insightSources: ChatTaskSource[] = [
-  { noteId: 1, sessionId: "session-a", evidence: "明天整理接口文档", syncedAt: "2026-11-17T03:00:00Z", archived: false },
-  { noteId: 1, sessionId: "session-b", evidence: "接口文档要写清楚错误码", syncedAt: "2026-11-17T04:00:00Z", archived: false },
-  { noteId: 2, sessionId: "session-a", evidence: "正在做登录功能", syncedAt: "2026-11-16T03:00:00Z", archived: false },
-  { noteId: 3, sessionId: "session-c", evidence: "已经完成看板设计", syncedAt: "2026-11-01T03:00:00Z", archived: false },
-  { noteId: 99, sessionId: "deleted", evidence: "已删除事项", syncedAt: "2026-11-17T03:00:00Z", archived: false }
+  { noteId: 1, sessionId: "session-a", evidence: "明天整理接口文档", syncedAt: "2026-11-17T03:00:00Z" },
+  { noteId: 1, sessionId: "session-b", evidence: "接口文档要写清楚错误码", syncedAt: "2026-11-17T04:00:00Z" },
+  { noteId: 2, sessionId: "session-a", evidence: "正在做登录功能", syncedAt: "2026-11-16T03:00:00Z" },
+  { noteId: 3, sessionId: "session-c", evidence: "已经完成看板设计", syncedAt: "2026-11-01T03:00:00Z" },
+  { noteId: 99, sessionId: "deleted", evidence: "已删除事项", syncedAt: "2026-11-17T03:00:00Z" }
 ];

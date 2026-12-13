@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Sparkles } from "lucide-react";
 
 interface AnalysisConfig { endpoint: string; model: string; namingEnabled: boolean }
 
@@ -64,9 +65,10 @@ export function SyncAnalysisSettings() {
     }
   }
 
-  return <section className="chat-sync-settings ci-ai-naming-settings" aria-labelledby="ci-ai-naming-title">
+  return <section className="chat-sync-settings" aria-labelledby="ci-ai-naming-title">
     <div className="chat-sync-heading">
       <div className="chat-sync-label">
+        <Sparkles size={15} aria-hidden="true" />
         <span id="ci-ai-naming-title">AI 智能命名</span>
         <span className="chat-sync-state" role="status">{config?.namingEnabled ? "已开启" : config ? "未开启" : "需配置 API"}</span>
       </div>

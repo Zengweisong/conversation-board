@@ -1,9 +1,16 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { ChatSyncSettings } from "./ChatSyncSettings";
+import { ChatSyncSettings as Settings } from "./ChatSyncSettings";
+import { useChatSyncStatus } from "../hooks/useBoardRefresh";
+
+function ChatSyncSettings() {
+  const sync = useChatSyncStatus();
+  useEffect(() => { void sync.refreshStatus(); }, [sync.refreshStatus]);
+  return <Settings {...sync} />;
+}
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const container = document.createElement("div");

@@ -4,6 +4,9 @@ import { localDateKey, noteDateKey } from "./noteDateService";
 
 export const codeChangeEvidencePrefix = "Codex 已修改：";
 
+export const quotaWindowLabel = (minutes: number) => minutes % 1440 === 0 ? `${minutes / 1440} 天`
+  : minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
+
 interface CodexTurnUsage {
   totalTokens: number | null;
   quotaChanges: { windowMinutes: number; percentagePoints: number }[];
@@ -20,7 +23,7 @@ export interface ChatTaskSource {
   sessionId: string;
   evidence: string;
   syncedAt: string | null;
-  archived: boolean;
+  archived?: boolean;
   manual?: boolean;
   conversation?: boolean;
   projectId?: string | null;

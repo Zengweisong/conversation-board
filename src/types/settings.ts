@@ -24,6 +24,8 @@ export interface AppearanceSettings {
 
 export interface AppSettings extends AppearanceSettings {
   showCodexQuota: boolean;
+  showChatGptQuota: boolean;
+  includeLocalQuotaAccount: boolean;
   opacity: number;
   alwaysOnTop: boolean;
   launchOnStartup: boolean;
@@ -55,6 +57,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   themeColor: null,
   savedThemeColors: [],
   showCodexQuota: true,
+  showChatGptQuota: true,
+  includeLocalQuotaAccount: false,
   alwaysOnTop: true,
   launchOnStartup: false,
   showOnStartup: true,
@@ -90,6 +94,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     x: null, y: null, width: 820, height: 700, maximized: false, scaleFactor: 1
   },
   insightsWindow: {
-    x: null, y: null, width: 1080, height: 760, maximized: false, scaleFactor: 1
+    x: null, y: null, width: 1040, height: 680, maximized: false, scaleFactor: 1
   }
 };

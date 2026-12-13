@@ -81,6 +81,6 @@ try {
             ('对话采集失败：' + $_.Exception.Message), [System.Text.UTF8Encoding]::new($false))
     } catch { }
     # No transcript or credentials in hook output. Failure never blocks the conversation.
-    [Console]::Error.WriteLine('桌面便签未能收集本轮对话；请检查同步设置和日志。')
+    [Console]::Error.WriteLine('对话看板未能收集本轮对话，请检查同步设置和日志。')
 }
 exit 0
